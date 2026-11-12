@@ -311,12 +311,19 @@ canonical references and material limitations, without saving messages, logs or
 checkpoints. The first real trial recovered the expected phone-purchase context;
 this does not establish general retrieval accuracy.
 
-Retrieval has six model calls, ten total tool calls including structured formatting,
-and a 32,000-token estimated envelope with 4,000 reserved for output. The reserve is
-budget accounting, not a provider-enforced output cap. Oversized input fails
-explicitly; known call-limit exhaustion returns an incomplete-context result, and
-failed tools remain visible in limitations. The conversational factory also wires
-this workflow into chat; this isolated command does not use live checkpoints.
+Retrieval separates investigation from finalization. Investigation has up to six
+model calls and ten evidence-tool calls. A mandatory finalizer has no memory/search
+tools: it only submits notes, per-note reference strings and limitations through
+LangChain's ToolStrategy, with at most two model generations (one retry). Code
+resolves references into the typed handoff. Investigation limits preserve collected
+evidence for finalization; invalid final output fails visibly. Tool-based validation
+does not require Ollama Cloud to enforce a native JSON schema.
+
+Each stage checks a 32,000-token estimated envelope with 4,000 reserved for output.
+The reserve is budget accounting, not a provider-enforced output cap. Oversized
+input fails explicitly, and failed tools remain visible in limitations. The
+conversational factory also wires this workflow into chat; this isolated command
+does not use live checkpoints.
 
 Each new conversational input prepares the current and previous processing days'
 latest logs plus uncovered source messages, excluding messages already in the active
@@ -328,9 +335,28 @@ Orientation and selected context survive review pauses and are replaced on new i
 The main model has its own estimated 32,000-token envelope with 4,000 reserved for
 output, checked after transient instructions, time, evidence and tools are assembled.
 Unexpected retrieval failures or oversized input fail the turn visibly. No compaction
-or silent trimming is active. Retrieval initially inherits the parent run's nested
-stream/checkpoint configuration; isolation is deferred until after the first hosted
-UI observation. Internal retrieval events may therefore be visible during streaming.
+or silent trimming is active. Each retrieval pass runs without the parent graph's
+stream/checkpoint configuration. Explicitly bound tracing callbacks still observe
+investigation and finalization; Pleiades checkpoints the completed handoff. An
+interrupted investigation starts again. Live UI/Discord verification remains pending.
+
+### Read-only terminal conversation
+
+Run the same Pleiades application, including memory retrieval, without Agent Server:
+
+```sh
+LANGSMITH_TRACING=false uv run --no-sync python scripts/probe_agent.py
+```
+
+The runner reads the live evidence database through read-only transactions and
+keeps its temporary conversation in `InMemorySaver`. It omits source capture and
+the instruction-update tool. Each launch starts a fresh thread; `/quit` exits.
+Model calls and web search still use the configured providers, and optional
+Langfuse tracing still records inputs/outputs when enabled.
+
+For Ollama, transient model requests place conversation first, then supplied
+context, then instructions. Google retains a leading system message. These
+arrangements do not rewrite stored conversation messages.
 
 ### Manual live evidence preparation
 
@@ -360,6 +386,21 @@ The trial command above delegates to the same writer while requiring its isolate
 database/login and explicit historical date/cutoff. No trial artifacts are copied
 into live storage. These commands prepare evidence for the integrated conversational
 retriever. Scheduling and live UI verification remain pending.
+
+## Optional local observability
+
+The opt-in [Langfuse bundle](ops/langfuse/README.md) records main-model, retrieval
+and daily-writer inputs/outputs and tool activity. It runs in a separate Compose
+project with independent storage and localhost-only endpoints; ordinary application
+startup does not launch it. Install its client with
+`uv sync --locked --extra observability`, then follow the setup guide to create
+local credentials and enable `LANGFUSE_ENABLED`. Tracing is off by default and the
+core package works without that extra. LangSmith tracing remains disabled.
+
+`scripts/check.sh` installs the optional SDK for type/integration verification,
+forces trace export off and does not require a running Langfuse service. While
+tracing is enabled, use `uv run --no-sync` after explicit synchronization so uv
+does not remove the optional extra. The dev launcher already does this.
 
 ## Local Agent Server
 
@@ -537,8 +578,10 @@ single-user Discord DM adapter are the currently verified interaction surfaces.
 | `src/m45/` | Application package, typed configuration, database setup, source-history persistence, daily-log drafting/revision persistence, recent-context selection, provider-backed agent construction, and the Agent Server runtime export. | Application imports, persistence, context selection, model construction, and graph loading fail. |
 | `migrations/` | Alembic environment and versioned PostgreSQL schema changes. | Fresh and existing databases cannot be brought to the expected schema. |
 | `tests/` | Tests for source identity, daily-log boundaries/revisions, recent-context selection and formatting, middleware boundaries, deterministic agent behavior, and provider credential validation. | Persistence, context-selection, model-input, checkpoint, source-capture, and graph-runtime contracts lose automated verification. |
+| `ops/langfuse/` | Optional local trace backend, private-credential initialization and repeatable setup guide. | The bundled local tracing setup is lost; the core application still runs with tracing disabled. |
 | `scripts/check.sh` | Canonical local and CI verification workflow. | Local and CI checks no longer share one entry point. |
-| `scripts/dev.sh` | Canonical local Agent Server launcher with tracing and CLI analytics disabled. | Developers must reconstruct the correct privacy-preserving server command. |
+| `scripts/dev.sh` | Canonical local Agent Server launcher with LangSmith tracing and CLI analytics disabled; preserves optional Langfuse installation. | Developers must reconstruct the configured server command. |
+| `scripts/probe_agent.py` | Full Pleiades terminal conversation with read-only evidence access and RAM checkpoints. | Inspecting the same assistant without durable chat/source writes requires a separate runner. |
 | `scripts/write_daily_log.py` | Shared manual write/save/index workflow and live entry point for the previous/current processing days. | Manual live writing and the trial writer's shared implementation are lost. |
 | `scripts/trial_daily_log.py` | Historical date/cutoff entry point that pins the shared writer to the isolated trial database. | The existing historical-trial command is lost. |
 | `scripts/index_sources.py` | Refreshes retained live source passages and fills missing vectors. | Live evidence cannot be refreshed through its manual entry point. |

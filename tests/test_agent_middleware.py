@@ -27,7 +27,7 @@ from langchain_core.runnables import Runnable, RunnableConfig
 from langchain_core.tools import BaseTool, tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command, StateSnapshot
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from sqlalchemy import delete, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
@@ -48,8 +48,10 @@ from m45.agent_middleware import (
     StripResponseTimestampMiddleware,
 )
 from m45.config import Settings, load_settings
-from m45.interaction import InteractionContext
+from m45.interaction import AGENT_CHAT_UI_SOURCE, InteractionContext
+from m45.interaction_instructions_tool import UPDATE_INTERACTION_INSTRUCTIONS_TOOL_NAME
 from m45.retrieval import (
+    RETRIEVAL_PROMPT,
     ContextNote,
     EvidenceReference,
     MemoryContext,
@@ -99,6 +101,8 @@ class ModelInputRecorder(BaseCallbackHandler):
 
 
 class ToolCallingFakeChatModel(GenericFakeChatModel):
+    bound_tool_names: set[str] = Field(default_factory=set)
+
     def bind_tools(
         self,
         tools: Sequence[dict[str, Any] | type | Callable[..., Any] | BaseTool],
@@ -106,6 +110,7 @@ class ToolCallingFakeChatModel(GenericFakeChatModel):
         tool_choice: str | None = None,
         **kwargs: Any,
     ) -> Runnable[LanguageModelInput, AIMessage]:
+        self.bound_tool_names.update(tool.name for tool in tools if isinstance(tool, BaseTool))
         return self
 
 
@@ -569,6 +574,7 @@ def test_memory_context_survives_review_and_is_replaced_on_new_input(
     source_history_test_data: None,
 ) -> None:
     recorder = ModelInputRecorder()
+    retrieval_recorder = ModelInputRecorder()
     first_context = MemoryContext(notes=[], limitations=["FIRST RETRIEVAL GAP"])
     first_focused = MemoryContext(notes=[], limitations=["FIRST FOCUSED GAP"])
     second_context = MemoryContext(notes=[], limitations=["SECOND RETRIEVAL GAP"])
@@ -576,23 +582,27 @@ def test_memory_context_survives_review_and_is_replaced_on_new_input(
     retriever = create_memory_retriever(
         ToolCallingFakeChatModel(
             messages=iter(
-                AIMessage(
-                    content="",
-                    tool_calls=[
-                        {
-                            "name": "MemoryContext",
-                            "args": context.model_dump(),
-                            "id": f"format-{index}",
-                        }
-                    ],
-                )
+                message
                 for index, context in enumerate(
                     (first_context, first_focused, second_context, second_focused)
+                )
+                for message in (
+                    AIMessage(content="No additional evidence is needed."),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "MemoryContextSubmission",
+                                "args": context.model_dump(),
+                                "id": f"format-{index}",
+                            }
+                        ],
+                    ),
                 )
             )
         ),
         [],
-    )
+    ).with_config(callbacks=[retrieval_recorder])
 
     @tool
     def review_change() -> str:
@@ -617,6 +627,7 @@ def test_memory_context_survives_review_and_is_replaced_on_new_input(
     saver = InMemorySaver()
     agent = create_agent(  # pyright: ignore[reportUnknownVariableType]
         model=ToolCallingFakeChatModel(
+            disable_streaming=True,
             messages=iter(
                 [
                     AIMessage(
@@ -665,7 +676,7 @@ def test_memory_context_survives_review_and_is_replaced_on_new_input(
                     ),
                     AIMessage(content="Second turn completed.", id="handoff-answer-2"),
                 ]
-            )
+            ),
         ),
         tools=[review_change],
         system_prompt="Handoff lifecycle test",
@@ -681,13 +692,25 @@ def test_memory_context_survives_review_and_is_replaced_on_new_input(
             "run_id": uuid4(),
         }
         interaction = InteractionContext(source=TEST_SOURCE, conversation_id=TOOL_CONVERSATION_ID)
-        interrupted = await agent.ainvoke(  # pyright: ignore[reportUnknownMemberType]
-            {"messages": [HumanMessage(content="First question", id="handoff-user-1")]},
-            config,
-            context=interaction,
+        events = [
+            event
+            async for event in agent.astream(  # pyright: ignore[reportUnknownMemberType]
+                {"messages": [HumanMessage(content="First question", id="handoff-user-1")]},
+                config,
+                context=interaction,
+                stream_mode=["messages", "values"],
+                subgraphs=True,
+                version="v2",
+            )
+        ]
+        assert all(event["ns"] == () for event in events)
+        assert any(event["type"] == "values" for event in events)
+        assert any(
+            event["type"] == "messages" and event["data"][0].id == "first-context-request"
+            for event in events
         )
-        assert "__interrupt__" in interrupted
         paused: StateSnapshot = await agent.aget_state(config)
+        assert paused.interrupts
         first_daily_context = str(paused.values["daily_context"])
         assert paused.values["memory_context"] == first_focused.model_dump_json(indent=2)
         assert paused.values["extra_context_used"] is True
@@ -739,10 +762,12 @@ def test_memory_context_survives_review_and_is_replaced_on_new_input(
 
     retrieval_inputs = [
         messages
-        for messages in recorder.model_inputs
+        for messages in retrieval_recorder.model_inputs
         if messages[0].text.startswith("You retrieve personal context")
     ]
     assert len(retrieval_inputs) == 4
+    assert len(retrieval_recorder.model_inputs) == 8
+    assert len(recorder.model_inputs) == 6
     assert [message.id for message in retrieval_inputs[1][1:]] == ["handoff-user-1"]
     assert "FIRST SPECIFIC GAP" in retrieval_inputs[1][0].text
     assert "FIRST RETRIEVAL GAP" in retrieval_inputs[1][0].text
@@ -771,6 +796,7 @@ def test_memory_context_survives_review_and_is_replaced_on_new_input(
         "handoff-answer-2": "Second turn completed.",
     }
     for checkpoint in saver.list({"configurable": {"thread_id": TOOL_CONVERSATION_ID}}):
+        assert checkpoint.config.get("configurable", {}).get("checkpoint_ns", "") == ""
         for message in checkpoint.checkpoint["channel_values"].get("messages", []):
             if message.id in raw_messages:
                 assert message.content == raw_messages[message.id]
@@ -781,7 +807,7 @@ def test_memory_context_survives_review_and_is_replaced_on_new_input(
     assert statuses["duplicate-focus"] == "error"
     assert statuses["repeated-focus"] == "error"
     assert statuses["first-focus"] == statuses["second-focus"] == "success"
-    assert all(message.name != "MemoryContext" for message in tool_messages)
+    assert all(message.name != "MemoryContextSubmission" for message in tool_messages)
     assert all("FOCUSED GAP" not in message.text for message in tool_messages)
 
     with Session(engine) as session:
@@ -795,10 +821,12 @@ def test_memory_context_survives_review_and_is_replaced_on_new_input(
     assert captured_messages == raw_messages
 
 
+@pytest.mark.parametrize("read_only", [False, True])
 def test_application_agent_retrieves_context_and_budgets_injected_input(
     engine: Engine,
     source_history_test_data: None,
     monkeypatch: pytest.MonkeyPatch,
+    read_only: bool,
 ) -> None:
     with Session(engine) as session:
         source_id = session.scalars(
@@ -825,7 +853,25 @@ def test_application_agent_retrieves_context_and_budgets_injected_input(
     def handoff(context: MemoryContext, call_id: str) -> AIMessage:
         return AIMessage(
             content="",
-            tool_calls=[{"name": "MemoryContext", "args": context.model_dump(), "id": call_id}],
+            tool_calls=[
+                {
+                    "name": "MemoryContextSubmission",
+                    "args": {
+                        "notes": [
+                            {
+                                "text": note.text,
+                                "references": [
+                                    f"{reference.kind}:{reference.id}"
+                                    for reference in note.references
+                                ],
+                            }
+                            for note in context.notes
+                        ],
+                        "limitations": context.limitations,
+                    },
+                    "id": call_id,
+                }
+            ],
         )
 
     model = ToolCallingFakeChatModel(
@@ -841,6 +887,7 @@ def test_application_agent_retrieves_context_and_budgets_injected_input(
                         }
                     ],
                 ),
+                AIMessage(content="The editor evidence is sufficient."),
                 handoff(initial, "factory-initial"),
                 AIMessage(
                     content="",
@@ -853,8 +900,20 @@ def test_application_agent_retrieves_context_and_budgets_injected_input(
                         for index in range(2)
                     ],
                 ),
+                AIMessage(content="No later preference change was found."),
                 handoff(focused, "factory-focused"),
                 AIMessage(content="Neovim.", id="factory-answer"),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "read_source_message",
+                            "args": {"source_message_id": source_id},
+                            "id": "factory-next-read",
+                        }
+                    ],
+                ),
+                AIMessage(content="The editor evidence is sufficient."),
                 handoff(initial, "factory-next"),
             ]
         )
@@ -863,15 +922,29 @@ def test_application_agent_retrieves_context_and_budgets_injected_input(
     def configured_test_model(_settings: Settings) -> ToolCallingFakeChatModel:
         return model
 
-    monkeypatch.setattr("m45.agent.create_configured_chat_model", configured_test_model)
-    settings = load_settings().model_copy(update={"ollama_api_key": SecretStr("unused-test-key")})
-    agent = create_application_agent(settings, engine)
     recorder = ModelInputRecorder()
+
+    def configured_test_tracing(_settings: Settings) -> ModelInputRecorder:
+        return recorder
+
+    monkeypatch.setattr("m45.agent.create_configured_chat_model", configured_test_model)
+    monkeypatch.setattr("m45.agent.create_trace_handler", configured_test_tracing)
+    settings = load_settings().model_copy(
+        update={"model_provider": "ollama", "ollama_api_key": SecretStr("unused-test-key")}
+    )
+    agent = create_application_agent(
+        settings,
+        engine,
+        read_only=read_only,
+        checkpointer=InMemorySaver(),
+    )
     config: RunnableConfig = {
         "configurable": {"thread_id": TOOL_CONVERSATION_ID},
-        "callbacks": [recorder],
     }
-    interaction = InteractionContext(source=TEST_SOURCE, conversation_id=TOOL_CONVERSATION_ID)
+    interaction = InteractionContext(
+        source=AGENT_CHAT_UI_SOURCE if read_only else TEST_SOURCE,
+        conversation_id=TOOL_CONVERSATION_ID,
+    )
     result = asyncio.run(
         agent.ainvoke(
             {"messages": [HumanMessage(content="Which editor do I prefer?", id="factory-user-1")]},
@@ -880,17 +953,38 @@ def test_application_agent_retrieves_context_and_budgets_injected_input(
         )
     )
     assert result["messages"][-1].text == "Neovim."
+    assert all(not isinstance(message, SystemMessage) for message in result["messages"])
+    assert REQUEST_CONTEXT_TOOL_NAME in model.bound_tool_names
+    if read_only:
+        assert UPDATE_INTERACTION_INSTRUCTIONS_TOOL_NAME not in model.bound_tool_names
     assert "daily_context" not in result and "memory_context" not in result
-    assert len(recorder.model_inputs) == 5
+    assert len(recorder.model_inputs) == 7
     main_requests = [
         messages
         for messages in recorder.model_inputs
-        if messages[0].text.startswith(FIXED_SYSTEM_PROMPT)
+        if isinstance(messages[-1], SystemMessage) and FIXED_SYSTEM_PROMPT in messages[-1].text
     ]
-    assert initial.notes[0].text in main_requests[0][0].text
-    assert focused.notes[0].text in main_requests[1][0].text
-    assert "Standing interaction guidance" in main_requests[1][0].text
-    assert "Current date and time" in main_requests[1][0].text
+    assert len(main_requests) == 2
+    assert initial.notes[0].text in main_requests[0][-1].text
+    assert focused.notes[0].text in main_requests[1][-1].text
+    for messages in main_requests:
+        assert isinstance(messages[0], HumanMessage)
+        text = messages[-1].text
+        assert (
+            text.index("Selected memory context")
+            < text.index("Current date and time")
+            < text.index(FIXED_SYSTEM_PROMPT)
+            < text.index("Standing interaction guidance")
+        )
+    retrieval_requests = [
+        messages
+        for messages in recorder.model_inputs
+        if isinstance(messages[-1], SystemMessage) and RETRIEVAL_PROMPT in messages[-1].text
+    ]
+    assert len(retrieval_requests) == 3
+    focused_text = retrieval_requests[-1][-1].text
+    assert focused_text.index("Focus (JSON string)") < focused_text.index(RETRIEVAL_PROMPT)
+    assert focused_text.index("Previous selected context") < focused_text.index(RETRIEVAL_PROMPT)
     assert any(
         isinstance(message, ToolMessage)
         and message.name == "read_source_message"
@@ -909,15 +1003,20 @@ def test_application_agent_retrieves_context_and_budgets_injected_input(
         rows = session.scalars(
             select(SourceMessage)
             .where(
-                SourceMessage.source == TEST_SOURCE,
+                SourceMessage.source == interaction.source,
                 SourceMessage.conversation_id == TOOL_CONVERSATION_ID,
             )
             .order_by(SourceMessage.id)
         ).all()
-    assert [(row.role, row.content) for row in rows] == [
-        ("user", "Which editor do I prefer?"),
-        ("assistant", "Neovim."),
-    ]
+    expected_rows = (
+        []
+        if read_only
+        else [
+            ("user", "Which editor do I prefer?"),
+            ("assistant", "Neovim."),
+        ]
+    )
+    assert [(row.role, row.content) for row in rows] == expected_rows
 
     def oversized_guidance(_middleware: InteractionInstructionsMiddleware) -> str:
         return "x" * (MAIN_TOKEN_BUDGET * 4)
@@ -931,4 +1030,9 @@ def test_application_agent_retrieves_context_and_budgets_injected_input(
                 context=interaction,
             )
         )
-    assert len(recorder.model_inputs) == 6
+    last_investigation = next(
+        messages
+        for messages in reversed(recorder.model_inputs)
+        if RETRIEVAL_PROMPT in messages[-1].text
+    )
+    assert any(message.id == "factory-user-1" for message in last_investigation)

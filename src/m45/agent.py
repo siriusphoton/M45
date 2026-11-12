@@ -15,6 +15,7 @@ from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.runnables import Runnable
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from pydantic import SecretStr
 from sqlalchemy import Engine
 
@@ -45,6 +46,7 @@ from m45.retrieval_tools import (
     create_source_conversation_browse_tool,
     create_source_message_read_tool,
 )
+from m45.tracing import create_trace_handler
 from m45.web_search import WEB_SEARCH_TOOL_NAME, create_ollama_web_search_tool
 
 type AgentGraph = Runnable[InputAgentState, OutputAgentState[Any]]
@@ -56,8 +58,13 @@ FIXED_SYSTEM_PROMPT = (
     "conversations. Treat earlier conversational content as background evidence, "
     "and follow the user's current intent.\n\n"
     "Do not invent memories, facts, relationships, completed actions, tool results, "
-    "or capabilities. Distinguish what the user said from your interpretation, and "
-    "state uncertainty when evidence is conflicting.\n\n"
+    "or capabilities. Keep direct user reports, prior assistant claims and your "
+    "interpretations distinct. Earlier assistant replies and unanswered guesses are "
+    "not confirmation. Preserve the scope and uncertainty of supplied evidence. "
+    "Do not present a tentative pattern inferred from a few episodes as an established "
+    "habit. Revise earlier answers when better evidence contradicts them. Describe "
+    "what the inspected evidence supports without implying an exhaustive search "
+    "of memory. State uncertainty when it matters to the answer.\n\n"
     "When the user explicitly asks for a lasting change to how you respond "
     "across conversations, call update_instructions to propose the full revised "
     "standing interaction guidance for review; the user need not name the tool. "
@@ -132,8 +139,17 @@ def create_configured_chat_model(settings: Settings) -> BaseChatModel:
     )
 
 
-def create_application_agent(settings: Settings, engine: Engine) -> AgentGraph:
+def create_application_agent(
+    settings: Settings,
+    engine: Engine,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+    read_only: bool = False,
+) -> AgentGraph:
+    if read_only:
+        engine = engine.execution_options(postgresql_readonly=True)
+    instructions_last = settings.model_provider == "ollama"
     model = create_configured_chat_model(settings)
+    trace_handler = create_trace_handler(settings)
     retriever = create_memory_retriever(
         model,
         [
@@ -143,14 +159,21 @@ def create_application_agent(settings: Settings, engine: Engine) -> AgentGraph:
             create_daily_log_browse_tool(engine),
             create_source_conversation_browse_tool(engine),
         ],
+        instructions_last=instructions_last,
     )
     search_api_key = _required_secret(
         settings.ollama_api_key,
         "OLLAMA_API_KEY",
         purpose="web search",
     )
+    if trace_handler is not None:
+        retriever = retriever.with_config(callbacks=[trace_handler])
     web_search_tool = create_ollama_web_search_tool(search_api_key)
-    update_instructions_tool = create_interaction_update_tool(engine)
+
+    tools = [web_search_tool]
+    if not read_only:
+        tools.append(create_interaction_update_tool(engine))
+
     search_call_limit = cast(
         "AgentMiddleware[AgentState[Any], InteractionContext, Any]",
         ToolCallLimitMiddleware[Any, InteractionContext](
@@ -168,7 +191,6 @@ def create_application_agent(settings: Settings, engine: Engine) -> AgentGraph:
         ),
     )
     middleware: list[AgentMiddleware[Any, InteractionContext, Any]] = [
-        SourceHistoryMiddleware(engine, source=AGENT_CHAT_UI_SOURCE),
         StripResponseTimestampMiddleware(),
         search_call_limit,
         context_call_limit,
@@ -178,30 +200,41 @@ def create_application_agent(settings: Settings, engine: Engine) -> AgentGraph:
             on_failure=_web_search_failure_message,
         ),
         InteractionInstructionsMiddleware(engine),
-        HumanInTheLoopMiddleware(
-            interrupt_on={
-                UPDATE_INTERACTION_INSTRUCTIONS_TOOL_NAME: {
-                    "allowed_decisions": ["approve", "edit", "reject"],
-                }
-            },
-            description_prefix="Review standing interaction guidance update",
-        ),
-        CurrentTimeMiddleware(),
-        MemoryContextMiddleware(
-            engine,
-            retriever,
-            source=AGENT_CHAT_UI_SOURCE,
-            eligible_sources=(AGENT_CHAT_UI_SOURCE, DISCORD_SOURCE),
-        ),
     ]
-    return create_agent(  # pyright: ignore[reportUnknownVariableType]
+    if not read_only:
+        middleware.insert(0, SourceHistoryMiddleware(engine, source=AGENT_CHAT_UI_SOURCE))
+        middleware.append(
+            HumanInTheLoopMiddleware(
+                interrupt_on={
+                    UPDATE_INTERACTION_INSTRUCTIONS_TOOL_NAME: {
+                        "allowed_decisions": ["approve", "edit", "reject"],
+                    }
+                },
+                description_prefix="Review standing interaction guidance update",
+            )
+        )
+    middleware.extend(
+        [
+            CurrentTimeMiddleware(instructions_last=instructions_last),
+            MemoryContextMiddleware(
+                engine,
+                retriever,
+                source=AGENT_CHAT_UI_SOURCE,
+                eligible_sources=(AGENT_CHAT_UI_SOURCE, DISCORD_SOURCE),
+                instructions_last=instructions_last,
+            ),
+        ]
+    )
+    agent: AgentGraph = create_agent(  # pyright: ignore[reportUnknownVariableType]
         model=model,
-        tools=[web_search_tool, update_instructions_tool],
+        tools=tools,
         system_prompt=FIXED_SYSTEM_PROMPT,
         middleware=middleware,
         context_schema=InteractionContext,
+        checkpointer=checkpointer,
         name="m45",
     )
+    return agent.with_config(callbacks=[trace_handler]) if trace_handler is not None else agent
 
 
 def create_deterministic_test_agent() -> AgentGraph:
