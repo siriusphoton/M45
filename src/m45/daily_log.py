@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 
 from langchain.messages import HumanMessage, SystemMessage
 from langchain_core.language_models import BaseChatModel
+from langchain_core.runnables import RunnableConfig
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
@@ -274,6 +275,7 @@ async def draft_daily_log(
     as_of: datetime,
     messages: Sequence[SourceMessage],
     previous_log: str | None = None,
+    config: RunnableConfig | None = None,
 ) -> str:
     """Generate a candidate daily narrative without saving it"""
     if as_of.utcoffset() is None:
@@ -295,6 +297,7 @@ async def draft_daily_log(
     )
     response = await model.ainvoke(
         [SystemMessage(content=DAILY_LOG_PROMPT), request],
+        config=config,
     )
     draft = response.text.strip()
     if not draft:

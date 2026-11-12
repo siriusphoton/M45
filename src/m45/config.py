@@ -9,6 +9,10 @@ class Settings(BaseSettings):
 
     database_url: PostgresDsn
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    langfuse_enabled: bool = False
+    langfuse_base_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:3000")
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: SecretStr | None = None
     agent_server_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:2024")
     agent_server_assistant_id: str = "m45"
 

@@ -16,7 +16,10 @@ cleanup_test_database() {
 
 trap cleanup_test_database EXIT
 
-uv sync --locked
+# Verify the optional tracing integration without exporting test content.
+export LANGFUSE_ENABLED=false
+export LANGSMITH_TRACING=false
+uv sync --locked --extra observability
 "${compose[@]}" config --quiet
 uv run --no-sync ruff format --check .
 uv run --no-sync ruff check .

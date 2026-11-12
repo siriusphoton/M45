@@ -19,6 +19,7 @@ from m45.daily_log_indexing import DailyLogIndexingContext, embed_saved_daily_lo
 from m45.database import create_database_engine
 from m45.interaction import AGENT_CHAT_UI_SOURCE, DISCORD_SOURCE
 from m45.search_index import replace_daily_log_passages
+from m45.tracing import create_trace_handler, flush_traces
 
 
 async def write_daily_log(
@@ -30,6 +31,7 @@ async def write_daily_log(
     """Generate, save and index one log in the explicitly selected database."""
     settings = load_settings()
     engine = create_database_engine(settings)
+    trace_handler = None
     try:
         if engine.url.database != expected_database or engine.url.username != expected_database:
             raise ValueError(f"Use the {expected_database} database and login")
@@ -56,12 +58,18 @@ async def write_daily_log(
             f"Drafting {processing_day} from {len(messages)} sources; "
             f"base revision {base_revision_number}"
         )
+        trace_handler = create_trace_handler(settings)
         draft = await draft_daily_log(
             create_configured_chat_model(settings),
             processing_day=processing_day,
             as_of=as_of,
             messages=messages,
             previous_log=previous_log,
+            config={
+                "run_name": "daily_log_writer",
+                "callbacks": [trace_handler] if trace_handler is not None else [],
+                "metadata": {"processing_day": processing_day.isoformat()},
+            },
         )
 
         with Session(engine) as session, session.begin():
@@ -104,6 +112,8 @@ async def write_daily_log(
         )
     finally:
         engine.dispose()
+        if trace_handler is not None:
+            flush_traces(settings)
 
 
 async def main() -> None:
