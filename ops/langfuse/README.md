@@ -134,6 +134,44 @@ after explicit synchronization, or pass `--extra observability` to `uv run`.
 Canonical checks install the extra for type/integration coverage but force both
 Langfuse and LangSmith export off and never start the Langfuse stack.
 
+### ClickHouse diagnostic storage
+
+The mounted `clickhouse-config.xml` disables six internal diagnostic tables that
+Langfuse does not read, including ClickHouse's sampling-profiler `system.trace_log`.
+These are separate from Pleiades' LLM traces in Langfuse's event tables. Query,
+part and error tables remain enabled. Server-file logging keeps warnings and above,
+with a 10-MB rotation threshold and three rotations per log stream. Docker's
+container output also uses its bounded `local` logging driver.
+
+New installations receive these settings through the normal Compose startup.
+For an existing installation, applying the config stops future diagnostic growth
+but does not delete accumulated history. With ClickHouse running, deliberately
+clear the old profiler/text history and server log files using:
+
+```sh
+ops/langfuse/clean-clickhouse-diagnostics.sh
+```
+
+This removes rows from only `system.trace_log` and `system.text_log`, empties the
+current server log files in place, and removes their compressed rotations. It then
+briefly recreates only the ClickHouse container to load the config. It preserves
+Langfuse event tables, account data and volumes.
+It does not start or modify m45's PostgreSQL. The script works from any working
+directory and reuses the private service credentials without printing them.
+
+If PostgreSQL fails with `No space left on device`, inspect Docker's shared disk
+before changing database files or removing volumes:
+
+```sh
+docker system df -v
+colima ssh -- df -h /var/lib/docker
+```
+
+Large internal diagnostic tables can fill the shared disk even when Langfuse
+contains few application traces. Keep trace retention separate from this cleanup;
+the logging configuration does not expire application traces.
+See [Langfuse's system-log guidance](https://langfuse.com/self-hosting/configuration/scaling#clickhouse-system-log-tables).
+
 ## Privacy and versions
 
 Trace content goes to the configured local endpoint. Langfuse deployment telemetry,

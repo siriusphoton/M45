@@ -1,0 +1,16 @@
+<clickhouse>
+    <!-- Langfuse does not use these unbounded ClickHouse diagnostic tables. -->
+    <trace_log remove="1"/>
+    <text_log remove="1"/>
+    <opentelemetry_span_log remove="1"/>
+    <asynchronous_metric_log remove="1"/>
+    <metric_log remove="1"/>
+    <latency_log remove="1"/>
+
+    <!-- Keep query_log, part_log and error_log for troubleshooting. -->
+    <logger>
+        <level>warning</level>
+        <size>10M</size>
+        <count>3</count>
+    </logger>
+</clickhouse>
