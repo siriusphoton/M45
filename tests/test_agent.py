@@ -2,6 +2,8 @@ import asyncio
 
 import pytest
 from langchain.messages import AIMessage, HumanMessage
+from langchain_ollama import ChatOllama
+from ollama import Client
 
 from m45.agent import (
     create_configured_chat_model,
@@ -63,27 +65,30 @@ def test_deterministic_agent_runs_asynchronously_without_credentials() -> None:
 TEST_DATABASE_URL = "postgresql+psycopg://m45:m45@127.0.0.1:5433/m45_test"
 
 
-def test_google_genai_requires_its_api_key() -> None:
+def test_openai_requires_its_api_key() -> None:
     settings = Settings.model_validate(
         {
             "database_url": TEST_DATABASE_URL,
-            "model_provider": "google_genai",
-            "google_api_key": None,
+            "model_provider": "openai",
+            "openai_api_key": None,
         }
     )
 
-    with pytest.raises(ValueError, match="GOOGLE_API_KEY"):
+    with pytest.raises(ValueError, match="OPENAI_API_KEY"):
         create_configured_chat_model(settings)
 
 
-def test_ollama_cloud_requires_its_api_key() -> None:
+def test_local_ollama_does_not_require_an_openai_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    def skip_server_validation(_client: Client, _model: str) -> None:
+        pass
+
+    monkeypatch.setattr("langchain_ollama.chat_models.validate_model", skip_server_validation)
     settings = Settings.model_validate(
         {
             "database_url": TEST_DATABASE_URL,
             "model_provider": "ollama",
-            "ollama_api_key": None,
+            "openai_api_key": None,
         }
     )
 
-    with pytest.raises(ValueError, match="OLLAMA_API_KEY"):
-        create_configured_chat_model(settings)
+    assert isinstance(create_configured_chat_model(settings), ChatOllama)

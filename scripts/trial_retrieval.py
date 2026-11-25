@@ -49,6 +49,8 @@ async def main(question: str) -> None:
                 create_daily_log_browse_tool(engine),
                 create_source_conversation_browse_tool(engine),
             ],
+            instructions_last=settings.model_provider == "ollama",
+            native_output=settings.model_provider == "openai",
         )
         print(f"Retrieving at {now.isoformat()}; daily orientation: {len(orientation)} chars.")
         result = await retrieve_memory(

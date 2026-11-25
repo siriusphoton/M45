@@ -11,10 +11,11 @@ from langchain.agents.middleware import (
     ToolCallLimitMiddleware,
     ToolRetryMiddleware,
 )
-from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.runnables import Runnable
+from langchain_ollama import ChatOllama
+from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from pydantic import SecretStr
 from sqlalchemy import Engine
@@ -47,7 +48,7 @@ from m45.retrieval_tools import (
     create_source_message_read_tool,
 )
 from m45.tracing import create_trace_handler
-from m45.web_search import WEB_SEARCH_TOOL_NAME, create_ollama_web_search_tool
+from m45.web_search import WEB_SEARCH_TOOL_NAME, create_tavily_web_search_tool
 
 type AgentGraph = Runnable[InputAgentState, OutputAgentState[Any]]
 
@@ -105,37 +106,26 @@ def _required_secret(
 
 
 def create_configured_chat_model(settings: Settings) -> BaseChatModel:
-    if settings.model_provider == "google_genai":
+    if settings.model_provider == "openai":
         api_key = _required_secret(
-            settings.google_api_key,
-            "GOOGLE_API_KEY",
-            purpose="the selected model provider",
+            settings.openai_api_key,
+            "OPENAI_API_KEY",
+            purpose="the configured chat model",
         )
-
-        return init_chat_model(
-            settings.model_name_google,
-            model_provider="google_genai",
-            temperature=0.0,
-            api_key=api_key,
-            vertexai=False,
+        return ChatOpenAI(
+            model=settings.model_name_openai,
+            api_key=SecretStr(api_key),
+            use_responses_api=True,
+            reasoning={"effort": "medium"},
+            store=False,
+            include=["reasoning.encrypted_content"],
+            use_previous_response_id=False,
         )
-
-    api_key = _required_secret(
-        settings.ollama_api_key,
-        "OLLAMA_API_KEY",
-        purpose="the selected model provider",
-    )
-
-    return init_chat_model(
-        settings.model_name_ollama,
-        model_provider="ollama",
+    return ChatOllama(
+        model=settings.model_name_ollama,
         temperature=0.0,
+        validate_model_on_init=True,
         base_url=settings.ollama_base_url,
-        client_kwargs={
-            "headers": {
-                "Authorization": f"Bearer {api_key}",
-            }
-        },
     )
 
 
@@ -160,15 +150,16 @@ def create_application_agent(
             create_source_conversation_browse_tool(engine),
         ],
         instructions_last=instructions_last,
+        native_output=settings.model_provider == "openai",
     )
     search_api_key = _required_secret(
-        settings.ollama_api_key,
-        "OLLAMA_API_KEY",
+        settings.tavily_api_key,
+        "TAVILY_API_KEY",
         purpose="web search",
     )
     if trace_handler is not None:
         retriever = retriever.with_config(callbacks=[trace_handler])
-    web_search_tool = create_ollama_web_search_tool(search_api_key)
+    web_search_tool = create_tavily_web_search_tool(search_api_key)
 
     tools = [web_search_tool]
     if not read_only:

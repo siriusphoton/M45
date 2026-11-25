@@ -18,13 +18,12 @@ class Settings(BaseSettings):
 
     discord_bot_token: SecretStr | None = None
     discord_allowed_user_id: PositiveInt | None = None
-    model_provider: Literal["google_genai", "ollama"] = "google_genai"
-    model_name_google: str = "gemma-4-31b-it"
-    model_name_ollama: str = "gemma4:31b-cloud"
-
-    google_api_key: SecretStr | None = None
-    ollama_api_key: SecretStr | None = None
-    ollama_base_url: str = "https://ollama.com"
+    model_provider: Literal["openai", "ollama"] = "openai"
+    model_name_openai: str = "gpt-6-luna"
+    model_name_ollama: str = "qwen3.5:9b-mlx"
+    openai_api_key: SecretStr | None = None
+    tavily_api_key: SecretStr | None = None
+    ollama_base_url: str = "http://127.0.0.1:11434"
 
     embedding_model: str = "qwen3-embedding:0.6b"
     embedding_base_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:11434")

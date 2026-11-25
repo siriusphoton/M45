@@ -1,12 +1,17 @@
 import asyncio
+import json
 from datetime import date, datetime
+from typing import Any
 
 import pytest
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import BaseMessage, HumanMessage
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from m45.daily_log import (
+    DAILY_LOG_PROMPT,
     DailyLogRevision,
     DailyLogRevisionSource,
     append_daily_log_revision,
@@ -64,7 +69,16 @@ def test_daily_source_messages_respect_window_sources_and_cutoff(
     assert [message.message_id for message in morning_messages] == ["start"]
 
 
-def test_daily_writer_rejects_empty_model_output() -> None:
+@pytest.mark.parametrize("instructions_last", [False, True])
+def test_daily_writer_rejects_empty_model_output(instructions_last: bool) -> None:
+    requests: list[list[BaseMessage]] = []
+
+    class InputRecorder(BaseCallbackHandler):
+        def on_chat_model_start(
+            self, serialized: dict[str, Any], messages: list[list[BaseMessage]], **kwargs: Any
+        ) -> None:
+            requests.extend(messages)
+
     message = SourceMessage(
         id=1,
         source="discord",
@@ -74,7 +88,7 @@ def test_daily_writer_rejects_empty_model_output() -> None:
         content="I finished the report.",
         captured_at=datetime.fromisoformat("2026-10-09T12:00:00+05:30"),
     )
-    model = GenericFakeChatModel(messages=iter([" \n "]))
+    model = GenericFakeChatModel(messages=iter([" \n "]), callbacks=[InputRecorder()])
 
     with pytest.raises(ValueError, match="daily writer returned no text"):
         asyncio.run(
@@ -83,8 +97,24 @@ def test_daily_writer_rejects_empty_model_output() -> None:
                 processing_day=date(2026, 10, 9),
                 as_of=datetime.fromisoformat("2026-10-09T13:00:00+05:30"),
                 messages=[message],
+                instructions_last=instructions_last,
             )
         )
+
+    request = requests[0]
+    instructions = request[-1] if instructions_last else request[0]
+    source = request[0] if instructions_last else request[1]
+    runtime = request[-2] if instructions_last else request[-1]
+    assert instructions.text == DAILY_LOG_PROMPT
+    assert isinstance(source, HumanMessage)
+    record = json.loads(source.text.partition("\n")[2])[0]
+    assert (record["source_message_id"], record["role"], record["content"]) == (
+        1,
+        "user",
+        "I finished the report.",
+    )
+    assert "Review cutoff, exclusive" in runtime.text
+    assert "Previous daily log" in runtime.text
 
 
 def test_daily_log_revisions_preserve_history_and_exact_source_membership(

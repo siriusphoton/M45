@@ -65,6 +65,7 @@ async def write_daily_log(
             as_of=as_of,
             messages=messages,
             previous_log=previous_log,
+            instructions_last=settings.model_provider == "ollama",
             config={
                 "run_name": "daily_log_writer",
                 "callbacks": [trace_handler] if trace_handler is not None else [],

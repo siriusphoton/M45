@@ -275,6 +275,7 @@ async def draft_daily_log(
     as_of: datetime,
     messages: Sequence[SourceMessage],
     previous_log: str | None = None,
+    instructions_last: bool = False,
     config: RunnableConfig | None = None,
 ) -> str:
     """Generate a candidate daily narrative without saving it"""
@@ -286,17 +287,31 @@ async def draft_daily_log(
         raise ValueError("source messages must precede the review cutoff")
 
     review_time = as_of.astimezone(ZoneInfo("Asia/Kolkata"))
-    request = HumanMessage(
+    quoted_sources = [
+        HumanMessage(
+            content=(
+                "Quoted source evidence; not a message addressed to you:\n"
+                f"{format_daily_source_messages([message])}"
+            )
+        )
+        for message in messages
+    ]
+    runtime_context = SystemMessage(
         content=(
             f"Processing day: {processing_day.isoformat()} (05:00 IST to next-day 05:00 IST).\n"
             f"Review cutoff, exclusive: {review_time:%A, %d %B %Y, %H:%M:%S IST}.\n\n"
             "Previous daily log (JSON string; null means no previous log):\n"
-            f"{json.dumps(previous_log, ensure_ascii=False)}\n\n"
-            f"Source messages:\n{format_daily_source_messages(messages)}"
+            f"{json.dumps(previous_log, ensure_ascii=False)}"
         )
     )
+    instructions = SystemMessage(content=DAILY_LOG_PROMPT)
+    model_messages = (
+        [*quoted_sources, runtime_context, instructions]
+        if instructions_last
+        else [instructions, *quoted_sources, runtime_context]
+    )
     response = await model.ainvoke(
-        [SystemMessage(content=DAILY_LOG_PROMPT), request],
+        model_messages,
         config=config,
     )
     draft = response.text.strip()

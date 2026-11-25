@@ -7,10 +7,11 @@ from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.output_parsers import PydanticOutputParser
 from langchain_core.outputs import ChatResult
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool, tool
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from m45.retrieval import (
     RETRIEVAL_MODEL_CALL_LIMIT,
@@ -36,6 +37,15 @@ class ToolCallingModel(GenericFakeChatModel):
     ) -> Runnable[LanguageModelInput, AIMessage]:
         return self
 
+    def with_structured_output(
+        self,
+        schema: dict[str, Any] | type,
+        *,
+        include_raw: bool = False,
+        **kwargs: Any,
+    ) -> Runnable[LanguageModelInput, dict[str, Any] | BaseModel]:
+        return self | PydanticOutputParser(pydantic_object=MemoryContext)
+
     def _generate(
         self,
         messages: list[BaseMessage],
@@ -47,7 +57,9 @@ class ToolCallingModel(GenericFakeChatModel):
         return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
 
-def _handoff(context: MemoryContext) -> AIMessage:
+def _handoff(context: MemoryContext, *, native_output: bool = False) -> AIMessage:
+    if native_output:
+        return AIMessage(content=context.model_dump_json())
     return AIMessage(
         content="",
         tool_calls=[
@@ -71,8 +83,10 @@ def _handoff(context: MemoryContext) -> AIMessage:
     )
 
 
-@pytest.mark.parametrize("instructions_last", [False, True])
-def test_retriever_carries_history_orientation_and_evidence(instructions_last: bool) -> None:
+@pytest.mark.parametrize(("instructions_last", "native_output"), [(False, True), (True, False)])
+def test_retriever_carries_history_orientation_and_evidence(
+    instructions_last: bool, native_output: bool
+) -> None:
     queries: list[str] = []
 
     @tool
@@ -103,14 +117,33 @@ def test_retriever_carries_history_orientation_and_evidence(instructions_last: b
                         {"name": "lookup_memory", "args": {"query": "phone"}, "id": "lookup"}
                     ],
                 ),
-                AIMessage(content="The phone evidence is sufficient."),
-                _handoff(expected),
-                AIMessage(content="No additional evidence is needed."),
-                _handoff(empty),
+                *(
+                    []
+                    if native_output
+                    else [AIMessage(content="The phone evidence is sufficient.")]
+                ),
+                _handoff(expected, native_output=native_output),
+                *(
+                    []
+                    if native_output
+                    else [AIMessage(content="No additional evidence is needed.")]
+                ),
+                _handoff(empty, native_output=native_output),
+                *(
+                    []
+                    if native_output
+                    else [AIMessage(content="The earlier phone note still applies.")]
+                ),
+                _handoff(expected, native_output=native_output),
             ]
         )
     )
-    retriever = create_memory_retriever(model, [lookup_memory], instructions_last=instructions_last)
+    retriever = create_memory_retriever(
+        model,
+        [lookup_memory],
+        instructions_last=instructions_last,
+        native_output=native_output,
+    )
     messages: list[AnyMessage] = [
         HumanMessage(content="Can we talk about the phone?", id="user-1"),
         AIMessage(content="What would you like to know?", id="assistant-1"),
@@ -120,10 +153,14 @@ def test_retriever_carries_history_orientation_and_evidence(instructions_last: b
         retrieve_memory(retriever, messages=messages, daily_context="FIRST DAILY SNAPSHOT")
     )
     assert result == expected
+    assert len(model.requests) == (2 if native_output else 3)
     assert queries == ["phone"]
-    history = model.requests[0][:-1] if instructions_last else model.requests[0][1:]
+    history = model.requests[0][:-1] if instructions_last else model.requests[0][1:-1]
     assert history == messages
     assert len(messages) == 3
+    if not instructions_last:
+        assert "FIRST DAILY SNAPSHOT" not in model.requests[0][0].text
+        assert "FIRST DAILY SNAPSHOT" in model.requests[0][-1].text
     system_index = -1 if instructions_last else 0
     for request in model.requests:
         assert isinstance(request[system_index], SystemMessage)
@@ -141,8 +178,18 @@ def test_retriever_carries_history_orientation_and_evidence(instructions_last: b
     )
     assert second == empty
     assert queries == ["phone"]
-    assert len(model.requests[-1]) == 2
+    assert len(model.requests[-1]) == (3 if native_output else 2)
     assert "FIRST DAILY SNAPSHOT" not in "\n".join(message.text for message in model.requests[-1])
+    with pytest.raises(
+        ValueError, match="Retriever cited unavailable evidence: source_message:701"
+    ):
+        asyncio.run(
+            retrieve_memory(
+                retriever,
+                messages=[HumanMessage(content="Another question")],
+                daily_context="No evidence supplied on this run.",
+            )
+        )
 
 
 def test_retriever_preserves_tool_failure_even_when_model_omits_it() -> None:
@@ -160,14 +207,13 @@ def test_retriever_preserves_tool_failure_even_when_model_omits_it() -> None:
                         {"name": "lookup_memory", "args": {"query": "phone"}, "id": "lookup"}
                     ],
                 ),
-                AIMessage(content="The evidence tool was unavailable."),
-                _handoff(MemoryContext(notes=[], limitations=[])),
+                _handoff(MemoryContext(notes=[], limitations=[]), native_output=True),
             ]
         )
     )
     result = asyncio.run(
         retrieve_memory(
-            create_memory_retriever(model, [lookup_memory]),
+            create_memory_retriever(model, [lookup_memory], native_output=True),
             messages=[HumanMessage(content="Which phone?")],
             daily_context="No daily log available.",
         )
@@ -182,7 +228,7 @@ def test_retriever_stops_oversized_input_and_exhausted_runs() -> None:
     with pytest.raises(ValueError, match="retrieval input exceeds budget"):
         asyncio.run(
             retrieve_memory(
-                create_memory_retriever(model, []),
+                create_memory_retriever(model, [], native_output=True),
                 messages=[HumanMessage(content="Hello")],
                 daily_context="x" * (RETRIEVAL_TOKEN_BUDGET * 4),
             )
@@ -213,13 +259,13 @@ def test_retriever_stops_oversized_input_and_exhausted_runs() -> None:
                     )
                     for index in range(RETRIEVAL_MODEL_CALL_LIMIT)
                 ),
-                _handoff(MemoryContext(notes=[], limitations=[])),
+                _handoff(MemoryContext(notes=[], limitations=[]), native_output=True),
             ]
         )
     )
     result = asyncio.run(
         retrieve_memory(
-            create_memory_retriever(model, [read_memory]),
+            create_memory_retriever(model, [read_memory], native_output=True),
             messages=[HumanMessage(content="Hello")],
             daily_context="No daily log available.",
         )
@@ -244,7 +290,7 @@ def test_retriever_stops_oversized_input_and_exhausted_runs() -> None:
     with pytest.raises(ValueError, match="retrieval input exceeds budget"):
         asyncio.run(
             retrieve_memory(
-                create_memory_retriever(model, [read_memory]),
+                create_memory_retriever(model, [read_memory], native_output=True),
                 messages=[HumanMessage(content="Which phone?")],
                 daily_context="No daily log available.",
             )
@@ -262,13 +308,13 @@ def test_retriever_stops_oversized_input_and_exhausted_runs() -> None:
                         for index in range(11)
                     ],
                 ),
-                _handoff(MemoryContext(notes=[], limitations=[])),
+                _handoff(MemoryContext(notes=[], limitations=[]), native_output=True),
             ]
         )
     )
     result = asyncio.run(
         retrieve_memory(
-            create_memory_retriever(model, [read_memory]),
+            create_memory_retriever(model, [read_memory], native_output=True),
             messages=[HumanMessage(content="Which phone?")],
             daily_context="No daily log available.",
         )
@@ -320,5 +366,5 @@ def test_incomplete_extra_retrieval_preserves_previous_evidence() -> None:
     assert result.notes == previous.notes
     assert result.limitations[0] == "Purchase is unconfirmed."
     assert any("Model call" in limitation for limitation in result.limitations)
-    assert "Find a purchase confirmation." in model.requests[0][0].text
-    assert "Galaxy S25 FE" in model.requests[0][0].text
+    assert "Find a purchase confirmation." in model.requests[0][-1].text
+    assert "Galaxy S25 FE" in model.requests[0][-1].text

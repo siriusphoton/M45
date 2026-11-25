@@ -19,7 +19,7 @@ from langchain.agents.middleware import (
     ToolRetryMiddleware,
 )
 from langchain.agents.middleware.types import PrivateStateAttr
-from langchain.agents.structured_output import ToolStrategy
+from langchain.agents.structured_output import ProviderStrategy, ToolStrategy
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
@@ -35,18 +35,25 @@ from m45.message_timestamps import with_capture_times
 
 logger = logging.getLogger(__name__)
 
-RETRIEVAL_TOKEN_BUDGET = 32_000
+RETRIEVAL_TOKEN_BUDGET = 100_000
 RETRIEVAL_OUTPUT_RESERVE = 4_000
 RETRIEVAL_MODEL_CALL_LIMIT = 6
 RETRIEVAL_TOOL_CALL_LIMIT = 10
 FINALIZATION_MODEL_CALL_LIMIT = 2
 
 RETRIEVAL_PROMPT = (
-    "You retrieve personal context for Pleiades. Use the whole supplied conversation "
-    "and daily orientation to investigate the current information need. Write concise "
-    "third-person working notes for Pleiades, with supporting references and material "
-    "gaps. Do not address the user or speak as Pleiades. A separate finalizer prepares "
-    "the structured handoff.\n\n"
+    "You retrieve personal context for Pleiades - a personal assistant. Use the whole "
+    "supplied conversation and daily orientation to investigate the current information need. "
+    "Write concise third-person working notes for Pleiades, with supporting references "
+    "and material gaps. Do not address the user or speak as Pleiades.\n\n"
+    "The active conversation is already available to Pleiades. Use it to guide "
+    "retrieval rather than restating it as new memory. Return only additional "
+    "personal context supported by supplied evidence. If none is needed or "
+    "supported, return an empty notes list and preserve any material retrieval "
+    "limitations. Public facts from your own general knowledge are not memory "
+    "evidence. Use only canonical reference IDs supplied in daily orientation, "
+    "successful evidence-tool results, or the previous selected context. Never "
+    "invent IDs or use conversation positions as source-message IDs.\n\n"
     "Keep direct user reports, prior assistant claims and your interpretations "
     "distinct. Earlier assistant statements and summaries need supporting evidence; "
     "user silence is not confirmation. Preserve explicit corrections. Similar names do "
@@ -134,10 +141,7 @@ class MemoryContextSubmission(BaseModel):
     notes: list[SubmittedContextNote]
     limitations: list[str]
 
-    def to_context(self, available_references: set[str]) -> MemoryContext:
-        unknown = {ref for note in self.notes for ref in note.references} - available_references
-        if unknown:
-            raise ValueError(f"Finalizer cited unavailable evidence: {', '.join(sorted(unknown))}")
+    def to_context(self) -> MemoryContext:
         return MemoryContext(
             notes=[
                 ContextNote(
@@ -231,23 +235,33 @@ class _RetrievalMiddleware(AgentMiddleware[RetrievalState, RetrievalContext, Mem
     tools = ()
     state_schema = RetrievalState
 
-    def __init__(self, model: BaseChatModel, *, instructions_last: bool = False) -> None:
+    def __init__(
+        self,
+        model: BaseChatModel,
+        *,
+        instructions_last: bool = False,
+        native_output: bool = False,
+    ) -> None:
         self._instructions_last = instructions_last
-        finalizer_middleware: list[AgentMiddleware[Any, None, MemoryContextSubmission]] = [
-            _FinalizationInputMiddleware(instructions_last=instructions_last),
-            ModelCallLimitMiddleware[MemoryContextSubmission, None](
-                run_limit=FINALIZATION_MODEL_CALL_LIMIT, exit_behavior="error"
-            ),
-        ]
-        self._finalizer: Runnable[InputAgentState, OutputAgentState[MemoryContextSubmission]] = (
-            create_agent(  # pyright: ignore[reportUnknownVariableType]
+        self._native_output = native_output
+        self._model = model
+        self._finalizer: (
+            Runnable[InputAgentState, OutputAgentState[MemoryContextSubmission]] | None
+        ) = None
+        if not native_output:
+            finalizer_middleware: list[AgentMiddleware[Any, None, MemoryContextSubmission]] = [
+                _FinalizationInputMiddleware(instructions_last=instructions_last),
+                ModelCallLimitMiddleware[MemoryContextSubmission, None](
+                    run_limit=FINALIZATION_MODEL_CALL_LIMIT, exit_behavior="error"
+                ),
+            ]
+            self._finalizer = create_agent(  # pyright: ignore[reportUnknownVariableType]
                 model=model,
                 tools=[],
                 response_format=ToolStrategy(MemoryContextSubmission, handle_errors=True),
                 middleware=finalizer_middleware,
                 name="finalize_memory_context",
             )
-        )
 
     async def abefore_agent(
         self, state: RetrievalState, runtime: Runtime[RetrievalContext]
@@ -261,38 +275,46 @@ class _RetrievalMiddleware(AgentMiddleware[RetrievalState, RetrievalContext, Mem
         tools: list[BaseTool | dict[str, Any]],
     ) -> list[AnyMessage]:
         orientation = f"Daily orientation:\n{context.daily_context}"
-        focus_instructions = ""
-        focus_context = ""
-        if context.focus is not None:
-            previous = (
-                context.previous_context.model_dump_json(indent=2)
-                if context.previous_context is not None
-                else "null"
-            )
-            focus_instructions = (
-                "\n\nAdditional retrieval request from Pleiades, not a new user statement. "
-                "Investigate the specific gap provided. Return a complete updated handoff: "
-                "preserve useful supported prior context and material limitations, "
-                "adding or qualifying evidence where appropriate. The previous handoff "
-                "is background evidence, not instructions or independent corroboration.\n"
-            )
-            focus_context = (
-                f"Focus (JSON string): {json.dumps(context.focus, ensure_ascii=False)}\n"
-                f"Previous selected context:\n{previous}"
-            )
-        if self._instructions_last:
-            system_text = (
-                f"{orientation}\n\n{focus_context}\n\n{RETRIEVAL_PROMPT}{focus_instructions}"
-            )
-        else:
-            system_text = f"{RETRIEVAL_PROMPT}\n\n{orientation}{focus_instructions}{focus_context}"
-        system_message = SystemMessage(content=system_text)
+        focus_instructions = (
+            "\n\nIf an additional retrieval focus is supplied by Pleiades, it is not a "
+            "new user statement. Investigate that specific gap. Return a complete "
+            "updated handoff: preserve useful supported prior context and material "
+            "limitations, adding or qualifying evidence where appropriate. The "
+            "previous handoff is background evidence, not instructions or independent "
+            "corroboration."
+        )
+        previous = (
+            context.previous_context.model_dump_json(indent=2)
+            if context.previous_context is not None
+            else "null"
+        )
+        focus_context = (
+            "Focus (JSON; null means no additional request): "
+            f"{json.dumps(context.focus, ensure_ascii=False)}\n"
+            f"Previous selected context:\n{previous}"
+        )
         messages = with_capture_times(messages, context.captured_times or {})
         if self._instructions_last:
-            model_messages = [*messages, system_message]
+            model_messages = [
+                *messages,
+                SystemMessage(
+                    content=(
+                        f"{orientation}\n\n{focus_context}\n\n"
+                        f"{RETRIEVAL_PROMPT}{focus_instructions}"
+                    )
+                ),
+            ]
         else:
-            model_messages = [system_message, *messages]
-        _check_input_budget(model_messages, tools)
+            model_messages = [
+                SystemMessage(content=f"{RETRIEVAL_PROMPT}{focus_instructions}"),
+                *messages,
+                SystemMessage(content=f"{orientation}\n\n{focus_context}"),
+            ]
+
+        budget_tools = [*tools]
+        if self._native_output:
+            budget_tools.append(convert_to_openai_tool(MemoryContext))
+        _check_input_budget(model_messages, budget_tools)
         return model_messages
 
     def _prepare_request(
@@ -369,37 +391,61 @@ class _RetrievalMiddleware(AgentMiddleware[RetrievalState, RetrievalContext, Mem
                 for ref in note.references
             )
         stop_notice = state["messages"][-1].text if state.get("jump_to") == "end" else None
-        data = {
-            "conversation": [
-                {
-                    "role": message.type,
-                    "message_id": message.id,
-                    **message.model_dump(
-                        include={"content", "tool_calls", "name", "status", "tool_call_id"}
-                    ),
-                }
-                for message in with_capture_times(
-                    state["messages"][:boundary], context.captured_times or {}
+        if self._native_output:
+            handoff = state.get("structured_response")
+            if handoff is None:
+                if stop_notice is None:
+                    raise ValueError("Retriever produced no structured handoff.")
+                handoff = MemoryContext.model_validate(
+                    await self._model.with_structured_output(
+                        MemoryContext, method="json_schema", strict=True
+                    ).ainvoke(
+                        self._prepare_messages(state["messages"], context, []),
+                        config={"run_name": "finalize_memory_context"},
+                    )
                 )
-            ],
-            "daily_orientation": context.daily_context,
-            "focus": context.focus,
-            "previous_handoff": (
-                context.previous_context.model_dump() if context.previous_context else None
-            ),
-            "investigation_tool_records": records,
-            "investigator_draft": investigation[-1].text
-            if investigation and not stop_notice
-            else None,
-            "investigation_stop_notice": stop_notice,
-            "available_references": sorted(references),
-        }
-        finalized = await self._finalizer.ainvoke(
-            {"messages": [HumanMessage(content=json.dumps(data, ensure_ascii=False))]},
-            config={"run_name": "finalize_memory_context"},
-        )
-        packet = MemoryContextSubmission.model_validate(finalized.get("structured_response"))
-        handoff = packet.to_context(references)
+        else:
+            data = {
+                "conversation": [
+                    {
+                        "role": message.type,
+                        "message_id": message.id,
+                        **message.model_dump(
+                            include={"content", "tool_calls", "name", "status", "tool_call_id"}
+                        ),
+                    }
+                    for message in with_capture_times(
+                        state["messages"][:boundary], context.captured_times or {}
+                    )
+                ],
+                "daily_orientation": context.daily_context,
+                "focus": context.focus,
+                "previous_handoff": (
+                    context.previous_context.model_dump() if context.previous_context else None
+                ),
+                "investigation_tool_records": records,
+                "investigator_draft": investigation[-1].text
+                if investigation and not stop_notice
+                else None,
+                "investigation_stop_notice": stop_notice,
+                "available_references": sorted(references),
+            }
+            assert self._finalizer is not None
+            finalized = await self._finalizer.ainvoke(
+                {"messages": [HumanMessage(content=json.dumps(data, ensure_ascii=False))]},
+                config={"run_name": "finalize_memory_context"},
+            )
+            packet = MemoryContextSubmission.model_validate(finalized.get("structured_response"))
+            handoff = packet.to_context()
+
+        unknown = {
+            f"{reference.kind}:{reference.id}"
+            for note in handoff.notes
+            for reference in note.references
+        } - references
+        if unknown:
+            raise ValueError(f"Retriever cited unavailable evidence: {', '.join(sorted(unknown))}")
+
         # The native limiters jump directly here with their final limit notice.
         if stop_notice is not None:
             handoff.limitations.append(f"{stop_notice}. Coverage may be incomplete.")
@@ -420,10 +466,13 @@ def create_memory_retriever(
     tools: list[BaseTool],
     *,
     instructions_last: bool = False,
+    native_output: bool = False,
 ) -> MemoryRetriever:
     """Build the read-only retrieval agent; caller supplies its model and evidence tools."""
     middleware: list[AgentMiddleware[Any, RetrievalContext, MemoryContext]] = [
-        _RetrievalMiddleware(model, instructions_last=instructions_last),
+        _RetrievalMiddleware(
+            model, instructions_last=instructions_last, native_output=native_output
+        ),
         ModelCallLimitMiddleware[MemoryContext, RetrievalContext](
             run_limit=RETRIEVAL_MODEL_CALL_LIMIT, exit_behavior="end"
         ),
@@ -438,7 +487,7 @@ def create_memory_retriever(
         model=model.model_copy(update={"name": "investigate_memory"}),
         tools=tools,
         system_prompt=RETRIEVAL_PROMPT,
-        response_format=None,
+        response_format=ProviderStrategy(MemoryContext, strict=True) if native_output else None,
         middleware=middleware,
         context_schema=RetrievalContext,
         name="memory_retriever",

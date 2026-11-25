@@ -1,11 +1,11 @@
 # m45
 
 Early implementation of a personal assistant with continuity (planned product
-name: Pleiades). The project is currently version **0.4.0**.
+name: Pleiades). The project is currently version **0.6.0**.
 
 The current increment provides PostgreSQL-backed durable source-message history,
 daily-log revisions, evidence search and a LangGraph agent served through the local
-Agent Server. Ollama Cloud has been verified through Agent Chat UI, including
+Agent Server. An earlier Ollama Cloud version was verified through Agent Chat UI, including
 recall across two separate threads and
 the corresponding durable source rows. A single-user Discord DM adapter now calls
 the same private Agent Server and has been verified with complete live turns.
@@ -13,9 +13,9 @@ Recall has also been verified in both directions between Discord and a separate
 Agent Chat UI thread. The newly integrated retrieval path prepares daily orientation
 and selected evidence before Pleiades responds. These are separate checkpointed
 fields, injected into model requests without adding them to conversation messages.
-Live UI verification of this new path is pending. The model-call boundary supplies
+Live UI/Discord persistence and UI approval/resume are verified. The model-call boundary supplies
 the current date and time in India and capture times for active messages without persisting them in agent
-state. The agent can use Ollama Web Search for current external information while
+state. The agent uses Tavily web search for current external information while
 retaining tool exchanges in checkpoint state rather than durable source history.
 It removes an echoed leading IST timestamp from final assistant replies before
 they are saved; the raw prefix may briefly appear while Agent Chat UI streams.
@@ -311,17 +311,20 @@ canonical references and material limitations, without saving messages, logs or
 checkpoints. The first real trial recovered the expected phone-purchase context;
 this does not establish general retrieval accuracy.
 
-Retrieval separates investigation from finalization. Investigation has up to six
-model calls and ten evidence-tool calls. A mandatory finalizer has no memory/search
-tools: it only submits notes, per-note reference strings and limitations through
-LangChain's ToolStrategy, with at most two model generations (one retry). Code
-resolves references into the typed handoff. Investigation limits preserve collected
-evidence for finalization; invalid final output fails visibly. Tool-based validation
-does not require Ollama Cloud to enforce a native JSON schema.
+Retrieval has up to six investigation model calls and ten evidence-tool calls.
+OpenAI combines those tools with native structured output and returns the typed
+memory packet directly. If an effort limit stops investigation before a packet
+exists, one completion with no tools finalizes the collected evidence; code adds
+the limit warning. Local Ollama retains a separate ToolStrategy finalizer with no
+memory/search tools and at most two generations (one corrective retry). Code
+resolves its reference strings into the same typed handoff. Both paths reject
+references outside the supplied evidence; invalid final output fails visibly.
+Valid structure and existing references do not establish factual support.
 
-Each stage checks a 32,000-token estimated envelope with 4,000 reserved for output.
-The reserve is budget accounting, not a provider-enforced output cap. Oversized
-input fails explicitly, and failed tools remain visible in limitations. The
+Retrieval checks a 100,000-token estimated envelope with 4,000 reserved for output,
+including its native output schema or local finalizer schema. The reserve is
+budget accounting, not a provider-enforced output cap. Oversized input fails
+explicitly, and failed tools remain visible in limitations. The
 conversational factory also wires this workflow into chat; this isolated command
 does not use live checkpoints.
 
@@ -338,7 +341,8 @@ Unexpected retrieval failures or oversized input fail the turn visibly. No compa
 or silent trimming is active. Each retrieval pass runs without the parent graph's
 stream/checkpoint configuration. Explicitly bound tracing callbacks still observe
 investigation and finalization; Pleiades checkpoints the completed handoff. An
-interrupted investigation starts again. Live UI/Discord verification remains pending.
+interrupted investigation starts again. Live UI/Discord persistence and a UI
+approval/resume have been exercised, including retained context across review.
 
 ### Read-only terminal conversation
 
@@ -354,9 +358,12 @@ the instruction-update tool. Each launch starts a fresh thread; `/quit` exits.
 Model calls and web search still use the configured providers, and optional
 Langfuse tracing still records inputs/outputs when enabled.
 
-For Ollama, transient model requests place conversation first, then supplied
-context, then instructions. Google retains a leading system message. These
-arrangements do not rewrite stored conversation messages.
+OpenAI requests keep stable instructions first, conversation history next and
+changing time/memory context last. Local Ollama keeps instructions last. The writer
+quotes each source row separately before its changing review context. These layouts
+preserve source content and do not rewrite checkpointed conversation messages;
+cache reuse depends on matching prefixes and request size, and does not guarantee
+net cost savings.
 
 ### Manual live evidence preparation
 
@@ -385,7 +392,8 @@ saved; recover vectors for the reported revision instead of regenerating the log
 The trial command above delegates to the same writer while requiring its isolated
 database/login and explicit historical date/cutoff. No trial artifacts are copied
 into live storage. These commands prepare evidence for the integrated conversational
-retriever. Scheduling and live UI verification remain pending.
+retriever. Daily writing remains manually triggered; the live chat path has been
+exercised.
 
 ## Optional local observability
 
@@ -396,6 +404,9 @@ startup does not launch it. Install its client with
 `uv sync --locked --extra observability`, then follow the setup guide to create
 local credentials and enable `LANGFUSE_ENABLED`. Tracing is off by default and the
 core package works without that extra. LangSmith tracing remains disabled.
+The bundle limits ClickHouse's internal diagnostic logging independently of
+application trace retention. Its setup guide also covers targeted recovery of
+diagnostic space on existing installations.
 
 `scripts/check.sh` installs the optional SDK for type/integration verification,
 forces trace export off and does not require a running Langfuse service. While
@@ -404,8 +415,11 @@ does not remove the optional extra. The dev launcher already does this.
 
 ## Local Agent Server
 
-Set `MODEL_PROVIDER` and its corresponding credential in `.env`, then start the
-agent:
+Set `MODEL_PROVIDER=openai` or `MODEL_PROVIDER=ollama` in `.env`. OpenAI uses
+`MODEL_NAME_OPENAI` (default `gpt-6-luna`) and `OPENAI_API_KEY`; local Ollama uses
+`MODEL_NAME_OLLAMA` (default `qwen3.5:9b-mlx`) and `OLLAMA_BASE_URL`
+(default `http://127.0.0.1:11434`). Both use `TAVILY_API_KEY` for web search.
+Start the agent:
 
 ```sh
 ./scripts/dev.sh
@@ -417,18 +431,18 @@ tracing. The development server supplies thread checkpointing and saves its
 disposable local state under `.langgraph_api/`; application graph code does not
 create a checkpointer.
 
-The runtime supports `google_genai` and `ollama` through LangChain's native chat
-model integrations. Each provider keeps its own configured model name, so changing
-`MODEL_PROVIDER` selects the complete provider profile. Ollama Cloud has been
-verified with two turns in Agent Chat UI, including server-owned thread history.
-Both provider configurations request a sampling temperature of `0.0`; this does
-not guarantee identical outputs across runs.
-The Google Gemini API path is configured and type-checked but has not yet completed
-a live request because the selected free-tier model was at capacity.
+One provider is selected for the assistant, retriever and writer; the setting does
+not mix providers by role. OpenAI uses Responses with medium reasoning, provider
+response storage disabled and encrypted reasoning metadata carried through
+LangGraph messages. Local Ollama uses temperature `0.0` and validates model
+availability during construction, so its server must already be running.
+Google/cloud Ollama configuration has been retired. Provider construction and
+the shared graph are tested offline; the OpenAI path has also completed a read-only
+memory/web-search trial. Local Ollama inference is not established by that trial.
 
-Web search uses the Ollama API independently of the selected chat-model provider,
-so `OLLAMA_API_KEY` is required even when `MODEL_PROVIDER=google_genai`. Search
-queries should minimize personal information. Retrieved content is treated as
+Web search uses Tavily independently of the chat provider. Basic search returns
+at most three results, without generated answers or raw pages. Search queries
+should minimize personal information. Retrieved content is treated as
 untrusted evidence, and the agent is instructed to cite the source URLs it uses.
 Each run may call search at most three times, and a failed call is retried once
 before the model receives a sanitized failure message.
@@ -537,8 +551,10 @@ also exposes the bounded `request_context` tool and checks the fully assembled m
 model input. It must remain last in the model middleware list for that accounting.
 
 `CurrentTimeMiddleware` computes the current date and time in `Asia/Kolkata` for
-each model call and adds it transiently to the system message before memory
-context. This value is neither added to agent state nor saved in checkpoints.
+each model call and adds it transiently before memory context. OpenAI receives
+runtime system messages after conversation history; Ollama receives combined
+context before its final instructions. The clock value is neither added to agent
+state nor saved in checkpoints.
 
 `InteractionInstructionsMiddleware` adds the latest standing interaction
 guidance from application PostgreSQL to each model call. Revision 0 is the
@@ -553,18 +569,19 @@ propose an update until its adapter supports review and resume.
 from a final assistant message before it reaches checkpoint state and source
 capture. The streaming UI can show the prefix until that final state update.
 
-`web_search` calls Ollama Web Search and returns up to three title, URL, and
+`web_search` calls Tavily and returns up to three title, URL, and
 content blocks. LangChain's native tool-call limit and retry middleware bound its
 use. Tool-call requests and results remain in LangGraph checkpoint history so a
 run can be reconstructed, while `source_messages` stores only the submitted user
 message and completed assistant response.
 
 `create_application_agent` builds the real LangGraph agent with the configured
-Google GenAI or Ollama chat model. `runtime.py` loads typed settings and exports
+OpenAI or local Ollama chat model. `runtime.py` loads typed settings and exports
 the compiled graph that Agent Server imports once. `create_deterministic_test_agent`
 provides the credential-free model used by automated tests. Tests cover repeated
 invocations, distinct generated assistant-message IDs, and clear failures for a
-missing selected-provider credential. The middleware integration test separately
+missing OpenAI credential and local Ollama construction without one. Local server
+validation is stubbed in automated tests. The middleware integration test separately
 observes the actual model input, saved checkpoint messages, and durable source
 rows for one complete turn.
 
@@ -578,7 +595,7 @@ single-user Discord DM adapter are the currently verified interaction surfaces.
 | `src/m45/` | Application package, typed configuration, database setup, source-history persistence, daily-log drafting/revision persistence, recent-context selection, provider-backed agent construction, and the Agent Server runtime export. | Application imports, persistence, context selection, model construction, and graph loading fail. |
 | `migrations/` | Alembic environment and versioned PostgreSQL schema changes. | Fresh and existing databases cannot be brought to the expected schema. |
 | `tests/` | Tests for source identity, daily-log boundaries/revisions, recent-context selection and formatting, middleware boundaries, deterministic agent behavior, and provider credential validation. | Persistence, context-selection, model-input, checkpoint, source-capture, and graph-runtime contracts lose automated verification. |
-| `ops/langfuse/` | Optional local trace backend, private-credential initialization and repeatable setup guide. | The bundled local tracing setup is lost; the core application still runs with tracing disabled. |
+| `ops/langfuse/` | Optional local trace backend, private-credential initialization, bounded logging and diagnostic recovery. | The bundled local tracing setup is lost; the core application still runs with tracing disabled. |
 | `scripts/check.sh` | Canonical local and CI verification workflow. | Local and CI checks no longer share one entry point. |
 | `scripts/dev.sh` | Canonical local Agent Server launcher with LangSmith tracing and CLI analytics disabled; preserves optional Langfuse installation. | Developers must reconstruct the configured server command. |
 | `scripts/probe_agent.py` | Full Pleiades terminal conversation with read-only evidence access and RAM checkpoints. | Inspecting the same assistant without durable chat/source writes requires a separate runner. |

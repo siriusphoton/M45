@@ -323,7 +323,9 @@ class CurrentTimeMiddleware(
     ) -> ModelRequest[InteractionContext]:
         if self._instructions_last:
             return _prepend_system_text(request, self._context())
-        return _append_system_text(request, self._context())
+        return request.override(
+            messages=[*request.messages, SystemMessage(content=self._context())],
+        )
 
     def wrap_model_call(
         self,
@@ -705,7 +707,9 @@ class MemoryContextMiddleware(
             )
             model_messages = request.messages
         else:
-            request = _append_system_text(request, context)
+            request = request.override(
+                messages=[*request.messages, SystemMessage(content=context)],
+            )
             model_messages = [cast(SystemMessage, request.system_message), *request.messages]
         estimate = count_tokens_approximately(model_messages, tools=list(request.tools))
         if estimate + MAIN_OUTPUT_RESERVE > MAIN_TOKEN_BUDGET:
