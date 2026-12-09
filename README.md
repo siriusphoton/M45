@@ -194,6 +194,37 @@ content and capture timestamps. Source copying is currently a manual preparation
 step; the runner does not read from the live database. Keep private transcripts out
 of committed fixtures. Trial outputs do not enter live context or advance live coverage.
 
+For example, copy the 28 October processing day once, preserving original IDs and
+timestamps. Export completes before import starts, and the temporary CSV is removed
+on exit. Duplicate IDs are rejected rather than overwriting existing trial rows.
+
+```sh
+(
+  set -e
+  trial_sources_csv=$(mktemp /tmp/m45-trial-sources.XXXXXX)
+  trap 'rm -f "$trial_sources_csv"' EXIT
+
+  docker compose exec -T postgres psql -X -q -U m45 -d m45 -v ON_ERROR_STOP=1 \
+    -c "COPY (
+      SELECT id, source, conversation_id, message_id, role, content, captured_at
+      FROM public.source_messages
+      WHERE source IN ('agent_chat_ui', 'discord')
+        AND captured_at >= TIMESTAMPTZ '2026-10-28 05:00:00+05:30'
+        AND captured_at < TIMESTAMPTZ '2026-10-29 05:00:00+05:30'
+      ORDER BY captured_at, id
+    ) TO STDOUT WITH (FORMAT csv)" > "$trial_sources_csv"
+
+  docker compose exec -T postgres psql -X -U m45_trial -d m45_trial -v ON_ERROR_STOP=1 \
+    -c 'COPY public.source_messages (id, source, conversation_id, message_id, role, content, captured_at) FROM STDIN WITH (FORMAT csv);' \
+    < "$trial_sources_csv"
+)
+```
+
+This selected day has 12 messages. Only the trial source table receives inserts;
+the live database is read-only in this operation. Index the copied sources using
+`scripts/index_trial_sources.py` below before a consolidation preview. A daily log
+is optional orientation; full source evidence is supplied even when no log exists.
+
 With the selected day's source rows present, generate and persist a trial revision:
 
 ```sh
@@ -293,6 +324,42 @@ The `browse_daily_logs` tool discovers latest logs by processing-day range;
 ID within its conversation. Both return up to ten 300-character previews with
 continuation information. Full text uses the read tools. These capabilities are
 connected to the conversational retriever.
+
+Preview consolidation against copied trial messages:
+
+```sh
+DATABASE_URL=postgresql+psycopg://m45_trial:m45_trial@127.0.0.1:5432/m45_trial \
+LANGSMITH_TRACING=false \
+LANGFUSE_ENABLED=false \
+uv run --no-sync python scripts/trial_consolidation.py 2026-10-01
+```
+
+Add `--save` to generate and commit a proposal. Apply migrations first. The runner
+requires the trial database/login and configured OpenAI model; hybrid evidence
+search also needs the configured local embedding service. It supplies the full
+processing day's messages as context while assigning only unreviewed IDs. Account
+revisions, ambiguities and exact reviewed-message membership commit together.
+Unsupported merge/split notes reject the save. A fully reviewed day skips model
+work unless an open ambiguity is explicitly selected for reconsideration:
+
+```sh
+DATABASE_URL=postgresql+psycopg://m45_trial:m45_trial@127.0.0.1:5432/m45_trial \
+LANGSMITH_TRACING=false \
+LANGFUSE_ENABLED=false \
+uv run --no-sync python scripts/trial_consolidation.py 2026-10-01 --ambiguity 1
+```
+
+Repeat `--ambiguity` to select more IDs. Already-reviewed day messages remain
+available as evidence without being marked reviewed again. Add `--save` to commit
+account changes and supported ambiguity resolutions together. Answered ambiguity
+rows retain their original text and references with `resolved_at` set; selected
+answered rows are skipped. Partial answers remain open. Normal new-evidence runs
+can also search open ambiguities and read candidates completely before proposing
+their resolution. Search previews alone do not authorize it. Explicit `--ambiguity`
+remains available for catch-up; automatic triggering and next-day question delivery
+are not implemented yet.
+Separate preview and save invocations generate separate proposals. Tracing is
+disabled in this example; trial results do not enter live memory.
 
 Run the standalone retriever against the same isolated trial corpus:
 

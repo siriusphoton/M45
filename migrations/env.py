@@ -2,8 +2,11 @@ from logging.config import fileConfig
 
 from alembic import context
 
+from m45 import consolidation_runs as consolidation_runs
 from m45 import daily_log as daily_log
 from m45 import interaction_instructions as interaction_instructions
+from m45 import memory_accounts as memory_accounts
+from m45 import memory_ambiguities as memory_ambiguities
 from m45 import search_index as search_index
 from m45 import source_history as source_history
 from m45.config import load_settings
