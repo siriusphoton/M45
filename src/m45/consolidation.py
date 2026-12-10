@@ -59,12 +59,30 @@ class AmbiguityResolution(BaseModel):
     source_message_ids: list[PositiveInt] = Field(min_length=1)
 
 
+class ProposedAccountReplacement(BaseModel):
+    """An old account ID replaced by bodies in this proposal."""
+
+    account_id: PositiveInt
+    base_revision_number: PositiveInt
+    replacement_keys: list[str] = Field(
+        min_length=1,
+        description=(
+            "Keys of complete proposed bodies: one survivor for a merge, several for a split."
+        ),
+    )
+    source_message_ids: list[PositiveInt] = Field(min_length=1)
+    reason: str = Field(min_length=1)
+
+
 class ConsolidationProposal(BaseModel):
     """A read-only consolidation draft; structural validity does not prove its claims."""
 
     accounts: list[ProposedAccount]
     ambiguities: list[Ambiguity]
     resolutions: list[AmbiguityResolution] = Field(default_factory=list[AmbiguityResolution])
+    account_replacements: list[ProposedAccountReplacement] = Field(
+        default_factory=list[ProposedAccountReplacement]
+    )
     merge_split_notes: list[str]
     limitations: list[str]
 
@@ -121,6 +139,10 @@ def validate_proposal_references(
         elif message.name == "read_memory_account":
             account_id = payload["account_id"]
             available_accounts.add(account_id)
+            available_accounts.add(payload.get("requested_account_id", account_id))
+            if payload.get("status") == "split":
+                available_accounts.update(payload["replacement_account_ids"])
+                continue
             read_versions[(account_id, payload["revision_number"])] = payload["kind"]
             for entry in payload["entries"]:
                 available_sources.update(entry["source_message_ids"])
@@ -158,6 +180,26 @@ def validate_proposal_references(
                     raise ValueError(f"unknown proposed account key: {link.target}")
             else:
                 referenced_accounts.add(link.target)
+    replaced_ids: set[int] = set()
+    for replacement in proposal.account_replacements:
+        if replacement.account_id in replaced_ids:
+            raise ValueError("an account has multiple proposed identity replacements")
+        replaced_ids.add(replacement.account_id)
+
+        if replacement.account_id in targets:
+            raise ValueError("an account cannot be revised and replaced in the same proposal")
+
+        version = (replacement.account_id, replacement.base_revision_number)
+        if version not in read_versions:
+            raise ValueError(f"account revision {version} was not read")
+
+        if len(set(replacement.replacement_keys)) != len(replacement.replacement_keys):
+            raise ValueError("replacement keys must be unique")
+        if not set(replacement.replacement_keys) <= set(keys):
+            raise ValueError("replacement keys must identify complete proposed account bodies")
+
+        cited_sources.update(replacement.source_message_ids)
+        referenced_accounts.add(replacement.account_id)
 
     for ambiguity in proposal.ambiguities:
         cited_sources.update(ambiguity.source_message_ids)
