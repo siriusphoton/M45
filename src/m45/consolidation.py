@@ -10,7 +10,7 @@ from m45.daily_log import format_daily_source_messages
 from m45.memory_ambiguities import MemoryAmbiguity
 from m45.source_history import SourceMessage
 
-CONSOLIDATION_PROMPT = (
+_CONSOLIDATION_PROMPT = (
     "You consolidate personal memory for Pleiades. Investigate the supplied "
     "exchanges and propose useful maintained understanding. Do not answer the "
     "user or continue the quoted conversations.\n\n"
@@ -19,6 +19,7 @@ CONSOLIDATION_PROMPT = (
     "detail needs an account; ordinary details remain recoverable in sources "
     "and daily logs. A useful known intention can be maintained even when its "
     "outcome is unknown; preserve that uncertainty rather than omitting the intention.\n\n"
+    "{account_focus}"
     "Start with profile, relationship, ongoing_matter, event and "
     "scoped_understanding as kind names. Scoped understanding includes preferences, "
     "opinions, routines and qualified interpretations. Put the specific topic in "
@@ -57,8 +58,7 @@ CONSOLIDATION_PROMPT = (
     "its kind. Give every proposed account a unique local key. Link targets use "
     "an integer for an existing account or a local key for a proposed account. "
     "Explain the reason for each proposed account change.\n\n"
-    "Describe any justified merge or split only in merge_split_notes; do not "
-    "disguise it as an ordinary creation or replacement. "
+    "{identity_policy}"
     "Leave uncertain identities or associations unresolved instead of forcing "
     "a change. Record material ambiguities with source IDs and related_account_refs. "
     "Use saved integer IDs or proposal-local keys, as with account links; these "
@@ -72,6 +72,37 @@ CONSOLIDATION_PROMPT = (
     "accounts, keeping remaining uncertainty explicit. State evidence limitations. "
     "Empty lists are valid when no changes or ambiguities are warranted. "
     "Never claim that this draft has been saved."
+)
+
+
+CONSOLIDATION_PROMPT = _CONSOLIDATION_PROMPT.format(
+    account_focus="",
+    identity_policy=(
+        "Describe any justified merge or split only in merge_split_notes; do not "
+        "disguise it as an ordinary creation or replacement. "
+    ),
+)
+TRIAL_CONSOLIDATION_PROMPT = _CONSOLIDATION_PROMPT.format(
+    account_focus=(
+        "Keep each account focused on one coherent subject and update scope. Add details "
+        "because they develop that understanding, not merely because they share a topic "
+        "word. Use daily logs and source retrieval for an ordinary day's chronology; "
+        "maintain individual experiences or events when they are useful in their own right.\n\n"
+    ),
+    identity_policy=(
+        "For a supported merge or split, use account_replacements. Read every old "
+        "account completely and include its ID, base revision, supporting source IDs "
+        "and reason. Put complete destination bodies in accounts and identify them "
+        "by replacement_keys. A merge points each old ID to one continuing account's "
+        "key; a split points the old ID to several destination keys. Preserve useful "
+        "content, names, evidence and qualifications in those bodies. Do not also "
+        "revise an account whose ID is being replaced. A topic extraction can instead "
+        "revise the original account and create a linked account without replacing "
+        "its identity. Existing incoming links can retain the old ID when their "
+        "correct destination is uncertain. Leave merge_split_notes empty for executable "
+        "changes; use it only for reorganization ideas you cannot safely express, "
+        "which prevent the proposal from being saved. "
+    ),
 )
 
 
@@ -161,12 +192,30 @@ class AmbiguityResolution(BaseModel):
     source_message_ids: list[PositiveInt] = Field(min_length=1)
 
 
+class ProposedAccountReplacement(BaseModel):
+    """An old account ID replaced by bodies in this proposal."""
+
+    account_id: PositiveInt
+    base_revision_number: PositiveInt
+    replacement_keys: list[str] = Field(
+        min_length=1,
+        description=(
+            "Keys of complete proposed bodies: one survivor for a merge, several for a split."
+        ),
+    )
+    source_message_ids: list[PositiveInt] = Field(min_length=1)
+    reason: str = Field(min_length=1)
+
+
 class ConsolidationProposal(BaseModel):
     """A read-only consolidation draft; structural validity does not prove its claims."""
 
     accounts: list[ProposedAccount]
     ambiguities: list[Ambiguity]
     resolutions: list[AmbiguityResolution] = Field(default_factory=list[AmbiguityResolution])
+    account_replacements: list[ProposedAccountReplacement] = Field(
+        default_factory=list[ProposedAccountReplacement]
+    )
     merge_split_notes: list[str]
     limitations: list[str]
 
@@ -223,6 +272,10 @@ def validate_proposal_references(
         elif message.name == "read_memory_account":
             account_id = payload["account_id"]
             available_accounts.add(account_id)
+            available_accounts.add(payload.get("requested_account_id", account_id))
+            if payload.get("status") == "split":
+                available_accounts.update(payload["replacement_account_ids"])
+                continue
             read_versions[(account_id, payload["revision_number"])] = payload["kind"]
             for entry in payload["entries"]:
                 available_sources.update(entry["source_message_ids"])
@@ -278,6 +331,26 @@ def validate_consolidation_evidence(
                     raise ValueError(f"unknown proposed account key: {link.target}")
             else:
                 referenced_accounts.add(link.target)
+    replaced_ids: set[int] = set()
+    for replacement in proposal.account_replacements:
+        if replacement.account_id in replaced_ids:
+            raise ValueError("an account has multiple proposed identity replacements")
+        replaced_ids.add(replacement.account_id)
+
+        if replacement.account_id in targets:
+            raise ValueError("an account cannot be revised and replaced in the same proposal")
+
+        version = (replacement.account_id, replacement.base_revision_number)
+        if version not in read_versions:
+            raise ValueError(f"account revision {version} was not read")
+
+        if len(set(replacement.replacement_keys)) != len(replacement.replacement_keys):
+            raise ValueError("replacement keys must be unique")
+        if not set(replacement.replacement_keys) <= set(keys):
+            raise ValueError("replacement keys must identify complete proposed account bodies")
+
+        cited_sources.update(replacement.source_message_ids)
+        referenced_accounts.add(replacement.account_id)
 
     for ambiguity in proposal.ambiguities:
         cited_sources.update(ambiguity.source_message_ids)

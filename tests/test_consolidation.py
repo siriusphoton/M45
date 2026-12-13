@@ -114,7 +114,24 @@ def test_proposal_references_require_available_evidence() -> None:
             initial_source_ids=frozenset({11, 12}),
             investigation_messages=[search_hit],
         )
-
+    split_notice = ToolMessage(
+        name="read_memory_account",
+        tool_call_id="read-split-account",
+        content=json.dumps(
+            {
+                "account_id": 10,
+                "requested_account_id": 10,
+                "status": "split",
+                "replacement_account_ids": [20, 21],
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="was not read"):
+        validate_proposal_references(
+            proposal,
+            initial_source_ids=frozenset({11, 12}),
+            investigation_messages=[split_notice],
+        )
     unassigned = proposal.model_copy(deep=True)
     unassigned.resolutions = [
         AmbiguityResolution(

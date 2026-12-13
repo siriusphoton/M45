@@ -148,6 +148,25 @@ class MemoryAccountLink(Base):
     role: Mapped[str] = mapped_column(Text, primary_key=True)
 
 
+class MemoryAccountReplacement(Base):
+    """Keep an old identity addressable through its replacement accounts."""
+
+    __tablename__ = "memory_account_replacements"
+    __table_args__ = (
+        CheckConstraint(
+            "account_id <> replacement_account_id",
+            name="ck_memory_account_replacements_not_self",
+        ),
+    )
+
+    account_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("memory_accounts.id"), primary_key=True
+    )
+    replacement_account_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("memory_accounts.id"), primary_key=True
+    )
+
+
 @dataclass(frozen=True)
 class CitedEntry:
     content: str
@@ -249,8 +268,19 @@ def append_memory_account_revision(
     if any(not entry.content.strip() or not entry.source_message_ids for entry in entries):
         raise ValueError("each memory entry requires content and sources")
 
-    if session.get(MemoryAccount, account_id) is None:
+    account = session.scalar(
+        select(MemoryAccount).where(MemoryAccount.id == account_id).with_for_update()
+    )
+    if account is None:
         raise ValueError("memory account does not exist")
+
+    replaced_id = session.scalar(
+        select(MemoryAccountReplacement.account_id)
+        .where(MemoryAccountReplacement.account_id == account_id)
+        .limit(1)
+    )
+    if replaced_id is not None:
+        raise ValueError("memory account has been replaced; revise its current replacement")
 
     latest_number = session.scalar(
         select(MemoryAccountRevision.revision_number)
@@ -322,18 +352,137 @@ def append_memory_account_revision(
 def current_account_revision_eligibility(
     before: datetime | None = None,
 ) -> ColumnElement[bool]:
-    """Select each account's latest revision at the given receipt cutoff."""
+    """Select the latest revision of each still-active account at the receipt cutoff."""
     newer = aliased(MemoryAccountRevision)
     latest = select(newer.id).where(
         newer.account_id == MemoryAccountRevision.account_id,
         newer.revision_number > MemoryAccountRevision.revision_number,
     )
-    no_newer_revision = ~latest.exists()
+    retired = (
+        select(MemoryAccountReplacement.account_id)
+        .where(MemoryAccountReplacement.account_id == MemoryAccountRevision.account_id)
+        .correlate(MemoryAccountRevision)
+        .exists()
+    )
     if before is not None:
-        no_newer_revision = (MemoryAccountRevision.created_at < before) & ~latest.where(
-            newer.created_at < before
-        ).exists()
-    return no_newer_revision
+        latest = latest.where(newer.created_at < before)
+        return ~retired & ~latest.exists() & (MemoryAccountRevision.created_at < before)
+    return ~retired & ~latest.exists()
+
+
+def replace_memory_account(
+    session: Session,
+    *,
+    account_id: int,
+    base_revision_number: int,
+    replacement_account_ids: Sequence[int],
+) -> None:
+    """Record replacement identities after saving their bodies; caller owns the transaction."""
+    replacements = set(replacement_account_ids)
+    if not replacements or account_id in replacements:
+        raise ValueError("provide replacement accounts distinct from the old account")
+
+    all_ids = replacements | {account_id}
+    existing = set(
+        session.scalars(
+            select(MemoryAccount.id)
+            .where(MemoryAccount.id.in_(all_ids))
+            .order_by(MemoryAccount.id)
+            .with_for_update()
+        )
+    )
+    if existing != all_ids:
+        raise ValueError("replacement references missing accounts")
+
+    replaced_id = session.scalar(
+        select(MemoryAccountReplacement.account_id)
+        .where(MemoryAccountReplacement.account_id.in_(all_ids))
+        .limit(1)
+    )
+    if replaced_id is not None:
+        raise ValueError("only active accounts may participate in a replacement")
+
+    latest_number = session.scalar(
+        select(func.max(MemoryAccountRevision.revision_number)).where(
+            MemoryAccountRevision.account_id == account_id
+        )
+    )
+    if latest_number != base_revision_number:
+        raise ValueError("memory account changed since the proposed replacement")
+
+    saved_targets = set(
+        session.scalars(
+            select(MemoryAccountRevision.account_id)
+            .where(MemoryAccountRevision.account_id.in_(replacements))
+            .distinct()
+        )
+    )
+    if saved_targets != replacements:
+        raise ValueError("save replacement account bodies before replacing the old account")
+
+    session.add_all(
+        MemoryAccountReplacement(account_id=account_id, replacement_account_id=target_id)
+        for target_id in sorted(replacements)
+    )
+    session.flush()
+
+
+def load_memory_account(
+    session: Session,
+    *,
+    account_id: int,
+    revision_number: int | None = None,
+) -> dict[str, object]:
+    """Read current understanding through replacements, or one explicit historical revision."""
+    requested_id = account_id
+    if revision_number is None:
+        visited: set[int] = set()
+        while True:
+            if account_id in visited:
+                raise ValueError("cyclic memory account replacements")
+            visited.add(account_id)
+
+            replacements = list(
+                session.scalars(
+                    select(MemoryAccountReplacement.replacement_account_id)
+                    .where(MemoryAccountReplacement.account_id == account_id)
+                    .order_by(MemoryAccountReplacement.replacement_account_id)
+                )
+            )
+            if len(replacements) > 1:
+                return {
+                    "account_id": account_id,
+                    "requested_account_id": requested_id,
+                    "status": "split",
+                    "replacement_account_ids": replacements,
+                }
+            if not replacements:
+                break
+            account_id = replacements[0]
+
+    account = session.get(MemoryAccount, account_id)
+    content = load_memory_account_revision(
+        session, account_id=account_id, revision_number=revision_number
+    )
+    if account is None or content is None:
+        return {"error": "Account or requested revision not found."}
+
+    return {
+        "account_id": account.id,
+        "requested_account_id": requested_id,
+        "status": "historical" if revision_number is not None else "current",
+        "kind": account.kind,
+        "revision_number": content.revision.revision_number,
+        "title": content.revision.title,
+        "entries": [
+            {"content": entry.content, "source_message_ids": sorted(entry.source_message_ids)}
+            for entry in content.entries
+        ],
+        "links": [
+            {"target_account_id": link.target_account_id, "role": link.role}
+            for link in content.links
+        ],
+    }
 
 
 def find_memory_accounts(

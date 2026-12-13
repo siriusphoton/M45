@@ -18,6 +18,7 @@ from m45.capture_consolidation import (
     ConsolidationOperation,
     ConsolidationSave,
     ConsolidationToolResult,
+    prepare_capture_apply,
     prepare_capture_consolidation,
     run_capture_consolidation_tool,
     save_capture_consolidation,
@@ -30,10 +31,12 @@ from m45.memory_accounts import (
     CitedEntry,
     MemoryAccount,
     MemoryAccountLink,
+    MemoryAccountReplacement,
     MemoryAccountRevision,
     MemoryEntry,
     MemoryEntrySource,
     append_memory_account_revision,
+    replace_memory_account,
 )
 from m45.memory_ambiguities import MemoryAmbiguity
 from m45.source_history import SourceMessage, capture_source_message
@@ -96,6 +99,11 @@ def scope(engine: Engine) -> Iterator[Scope]:
         )
         session.execute(
             delete(MemoryAccountLink).where(MemoryAccountLink.account_revision_id.in_(revision_ids))
+        )
+        session.execute(
+            delete(MemoryAccountReplacement).where(
+                MemoryAccountReplacement.account_id.in_(account_ids)
+            )
         )
         session.execute(delete(MemoryEntrySource).where(MemoryEntrySource.entry_id.in_(entry_ids)))
         session.execute(delete(MemoryEntry).where(MemoryEntry.id.in_(entry_ids)))
@@ -186,6 +194,7 @@ def _state(engine: Engine) -> tuple[int, ...]:
         MemoryEntry,
         MemoryEntrySource,
         MemoryAccountLink,
+        MemoryAccountReplacement,
         MemoryAmbiguity,
         ConsolidationRun,
         ReviewedSource,
@@ -594,3 +603,169 @@ def test_approval_keeps_requested_historical_revision_with_unchanged_head(
     )
     with Session(engine) as session:
         assert session.get_one(ReviewedSource, int(current_source)).consolidation_id == preview_id
+
+
+def test_direct_apply_replays_the_logical_command_across_worker_restart(
+    engine: Engine, scope: Scope
+) -> None:
+    pending = _capture(engine, scope, "I signed up for the guitar workshop.", 16)
+    preview_id = uuid4()
+    preparation = prepare_capture_apply(engine, preview_id=preview_id, ambiguity_ids=(), **scope)
+    assert preparation is not None and "anchor" in preparation
+    original_read = _investigate(
+        engine,
+        preparation["anchor"],
+        "read_source_message",
+        {"source_message_id": pending},
+        **scope,
+    )
+    assert original_read["receipt"] is not None
+    retry = prepare_capture_apply(engine, preview_id=preview_id, ambiguity_ids=(), **scope)
+    assert retry is not None and "anchor" in retry
+    assert retry["anchor"] != preparation["anchor"]
+    with pytest.raises(ConsolidationConflict, match="different preview"):
+        validate_capture_consolidation(
+            engine,
+            anchor=retry["anchor"],
+            proposal=EMPTY_PROPOSAL,
+            tool_reads=(original_read["receipt"],),
+            **scope,
+        )
+    validated = validate_capture_consolidation(
+        engine,
+        anchor=retry["anchor"],
+        proposal=EMPTY_PROPOSAL,
+        tool_reads=(),
+        **scope,
+    )
+    assert "preview_id" in validated and "approval" in validated
+    assert validated["preview_id"] == str(preview_id)
+    assert "account_replacements" not in validated["proposal"]
+
+    approval = validated["approval"]
+
+    def save(proposal: dict[str, object], *, direct: bool) -> ConsolidationSave:
+        return save_capture_consolidation(
+            engine,
+            source=scope["source"],
+            conversation_ids=scope["conversation_ids"],
+            processing_day=scope["processing_day"],
+            preview_id=preview_id,
+            approval=approval,
+            proposal=proposal,
+            approval_signing_key=scope["signing_key"],
+            apply_ambiguity_ids=() if direct else None,
+        )
+
+    with pytest.raises(ConsolidationConflict, match="differs from the reviewed preview"):
+        save(validated["proposal"], direct=False)
+    with pytest.raises(ConsolidationConflict, match="differs from the reviewed preview"):
+        save({**EMPTY_PROPOSAL, "limitations": ["changed"]}, direct=True)
+
+    result = save(validated["proposal"], direct=True)
+    late = _capture(engine, scope, "I registered for the Saturday session.", 16)
+    restarted: Scope = {**scope, "signing_key": uuid4().bytes}
+    assert (
+        prepare_capture_apply(
+            engine,
+            preview_id=preview_id,
+            ambiguity_ids=(),
+            **restarted,
+        )
+        == result
+    )
+    with pytest.raises(ConsolidationConflict, match="conflicts with a saved run"):
+        prepare_capture_apply(
+            engine,
+            preview_id=preview_id,
+            ambiguity_ids=("1",),
+            **restarted,
+        )
+    fresh = prepare_capture_apply(engine, preview_id=uuid4(), ambiguity_ids=(), **restarted)
+    assert fresh is not None and "anchor" in fresh
+    assert fresh["pending_source_message_ids"] == [late]
+    with Session(engine) as session:
+        assert session.get_one(ReviewedSource, int(pending)).consolidation_id == preview_id
+        assert session.get(ReviewedSource, int(late)) is None
+
+
+def test_scoped_consolidation_keeps_retired_identities_and_operations_outside_the_pilot(
+    engine: Engine, scope: Scope
+) -> None:
+    original = _capture(engine, scope, "I prefer the guitar in the studio.", 15)
+    foreign = _capture(engine, scope, "A private guitar account.", 15, "foreign")
+    _capture(engine, scope, "I scheduled a studio practice.", 16)
+    predecessor = _account(engine, title="Guitar preference", source_ids=(original,))
+    successor = _account(engine, title="Guitar private", source_ids=(foreign,))
+    draft = prepare_capture_consolidation(engine, **scope)
+    assert draft is not None
+    assert "account_replacements" not in str(draft["proposal_schema"])
+    read = _investigate(
+        engine, draft["anchor"], "read_memory_account", {"account_id": predecessor}, **scope
+    )
+    assert read["receipt"] is not None
+    replacement_proposal: dict[str, object] = {
+        **EMPTY_PROPOSAL,
+        "account_replacements": [
+            {
+                "account_id": predecessor,
+                "base_revision_number": 1,
+                "replacement_keys": ["guitar"],
+                "source_message_ids": [original],
+                "reason": "Identity change needs review.",
+            },
+        ],
+    }
+    with pytest.raises(ConsolidationConflict, match="identity changes require review"):
+        validate_capture_consolidation(
+            engine,
+            anchor=draft["anchor"],
+            proposal=replacement_proposal,
+            tool_reads=(read["receipt"],),
+            **scope,
+        )
+    key = uuid4().bytes
+    validated = validate_capture_consolidation(
+        engine,
+        anchor=draft["anchor"],
+        proposal=EMPTY_PROPOSAL,
+        tool_reads=(read["receipt"],),
+        approval_signing_key=key,
+        **scope,
+    )
+    assert "preview_id" in validated and "approval" in validated
+
+    with Session(engine) as session, session.begin():
+        replace_memory_account(
+            session,
+            account_id=int(predecessor),
+            replacement_account_ids=[int(successor)],
+            base_revision_number=1,
+        )
+
+    with pytest.raises(ConsolidationConflict, match="account changed"):
+        save_capture_consolidation(
+            engine,
+            source=scope["source"],
+            conversation_ids=scope["conversation_ids"],
+            processing_day=scope["processing_day"],
+            preview_id=UUID(validated["preview_id"]),
+            approval=validated["approval"],
+            proposal=validated["proposal"],
+            approval_signing_key=key,
+        )
+    current = prepare_capture_consolidation(engine, **scope)
+    assert current is not None
+    search = _investigate(
+        engine, current["anchor"], "search_memory_accounts", {"query": "guitar"}, **scope
+    )
+    historical = _investigate(
+        engine,
+        current["anchor"],
+        "read_memory_account",
+        {"account_id": predecessor, "revision_number": 1},
+        **scope,
+    )
+    assert search["evidence"] == {"matches": []}
+    assert historical["evidence"] == {"status": "unavailable"}
+    assert historical["receipt"] is None

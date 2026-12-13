@@ -208,12 +208,11 @@ def current_account_versions(
 ) -> dict[int, int]:
     if not ids:
         return {}
-    statement = select(
-        MemoryAccountRevision.account_id, func.max(MemoryAccountRevision.revision_number)
-    ).where(MemoryAccountRevision.account_id.in_(ids))
-    if before is not None:
-        statement = statement.where(MemoryAccountRevision.created_at < before)
-    rows = session.execute(statement.group_by(MemoryAccountRevision.account_id)).tuples()
+    rows = session.execute(
+        select(MemoryAccountRevision.account_id, MemoryAccountRevision.revision_number).where(
+            MemoryAccountRevision.account_id.in_(ids), current_account_revision_eligibility(before)
+        )
+    ).tuples()
     return {account_id: version for account_id, version in rows}
 
 

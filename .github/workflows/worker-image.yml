@@ -1,0 +1,144 @@
+name: M45 worker image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: worker-image-${{ github.sha }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  worker-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.7-pg17-trixie
+        env:
+          POSTGRES_USER: m45
+          POSTGRES_PASSWORD: worker-image-fixture
+          POSTGRES_DB: m45_test
+        ports:
+          - '127.0.0.1:55431:5432'
+        options: >-
+          --health-cmd "pg_isready -U m45 -d m45_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the worker
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/m45-worker:${GITHUB_SHA}"
+          echo "M45_WORKER_IMAGE=$image" >> "$GITHUB_ENV"
+          docker build --tag "$image" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+      - name: Verify worker endpoints in the built image
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          DATABASE_URL: postgresql+psycopg://m45:worker-image-fixture@127.0.0.1:55431/m45_test
+          M45_CAPTURE_SOURCE: "kiln:00000000-0000-4000-8000-000000000001"
+        run: |
+          docker run --rm --entrypoint python "$M45_WORKER_IMAGE" -I -c '
+          import importlib.util
+          import os
+          assert os.getuid() != 0
+          omitted = ("langchain", "langchain_ollama", "langgraph", "langgraph_sdk", "ollama")
+          assert all(importlib.util.find_spec(name) is None for name in omitted)
+          import m45.capture_worker
+          '
+          docker exec "$POSTGRES_CONTAINER" psql -X -U m45 -d m45_test -v ON_ERROR_STOP=1 \
+            -c 'CREATE EXTENSION vector WITH SCHEMA public'
+          docker run --rm --network host --env DATABASE_URL --entrypoint alembic \
+            "$M45_WORKER_IMAGE" upgrade head
+          docker run --rm --network host --env DATABASE_URL --entrypoint alembic \
+            "$M45_WORKER_IMAGE" check
+
+          export M45_CAPTURE_TOKEN="$(openssl rand -hex 32)"
+          docker run --detach --rm --name m45-worker-smoke --network host \
+            --env DATABASE_URL --env M45_CAPTURE_SOURCE --env M45_CAPTURE_TOKEN "$M45_WORKER_IMAGE"
+          trap 'docker stop --time 5 m45-worker-smoke >/dev/null' EXIT
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          from urllib.error import HTTPError, URLError
+          from urllib.request import ProxyHandler, Request, build_opener
+
+          opener = build_opener(ProxyHandler({}))
+          headers = {
+              "Authorization": f"Bearer {os.environ['M45_CAPTURE_TOKEN']}",
+              "Content-Type": "application/json",
+          }
+          evidence = {
+              "source": os.environ["M45_CAPTURE_SOURCE"],
+              "conversation_id": "1",
+              "message_id": "2",
+              "role": "user",
+              "content": "Worker image fixture.",
+              "source_committed_at": "2026-12-11T04:59:59+05:30",
+          }
+
+          def send(path, payload):
+              request = Request(
+                  f"http://127.0.0.1:8766{path}",
+                  data=json.dumps(payload).encode(),
+                  headers=headers,
+              )
+              try:
+                  with opener.open(request, timeout=5) as response:
+                      body = response.read()
+                      return response.status, json.loads(body) if body else None
+              except HTTPError as response:
+                  with response:
+                      return response.code, json.load(response)
+
+          deadline = time.monotonic() + 15
+          while True:
+              try:
+                  status, receipt = send("/capture", evidence)
+                  break
+              except URLError:
+                  if time.monotonic() >= deadline:
+                      raise
+                  time.sleep(0.25)
+
+          assert status == 200, status
+          assert receipt["id"].isdigit() and receipt["captured_at"]
+          assert send("/capture", evidence) == (200, receipt)
+          assert send("/capture", {**evidence, "content": "Conflicting fixture."}) == (
+              409, {"error": "capture_conflict"}
+          )
+          assert send("/consolidation", {
+              "action": "begin_apply",
+              "conversation_ids": ["1"],
+              "processing_day": "2026-12-12",
+              "preview_id": "00000000-0000-4000-8000-000000000002",
+          }) == (204, None)
+          PY
+      - name: Publish the verified commit image
+        if: github.ref == 'refs/heads/main'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          if ! docker manifest inspect "$M45_WORKER_IMAGE" >/dev/null 2>&1; then
+            docker push "$M45_WORKER_IMAGE"
+          fi
+          digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$M45_WORKER_IMAGE")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '\n### M45 worker\n\n`%s`\n\n`%s@%s`\n' \
+            "$M45_WORKER_IMAGE" "${M45_WORKER_IMAGE%:*}" "$digest" >> "$GITHUB_STEP_SUMMARY"

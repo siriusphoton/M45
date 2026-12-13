@@ -34,6 +34,7 @@ from m45.capture_consolidation import (
     ConsolidationConflict,
     ConsolidationLimit,
     ConsolidationOperation,
+    prepare_capture_apply,
     prepare_capture_consolidation,
     run_capture_consolidation_tool,
     save_capture_consolidation,
@@ -286,8 +287,7 @@ type ConsolidationProof = Annotated[
 ]
 
 
-class ConsolidationPrepareRequest(PrepareRequest):
-    action: Literal["prepare"]
+class ConsolidationAssignmentRequest(PrepareRequest):
     ambiguity_ids: Annotated[tuple[RowId, ...], Field(max_length=32)] = ()
 
     @field_validator("ambiguity_ids")
@@ -296,6 +296,15 @@ class ConsolidationPrepareRequest(PrepareRequest):
         if len(ids) != len(set(ids)):
             raise ValueError("ambiguity IDs must be unique")
         return ids
+
+
+class ConsolidationPrepareRequest(ConsolidationAssignmentRequest):
+    action: Literal["prepare"]
+
+
+class ConsolidationBeginApplyRequest(ConsolidationAssignmentRequest):
+    action: Literal["begin_apply"]
+    preview_id: UUID
 
 
 class ConsolidationToolRequest(PrepareRequest, EvidenceToolRequest):
@@ -310,8 +319,7 @@ class ConsolidationValidateRequest(PrepareRequest):
     tool_reads: Annotated[tuple[ConsolidationProof, ...], Field(max_length=20)]
 
 
-class ConsolidationSaveRequest(PrepareRequest):
-    action: Literal["save"]
+class ConsolidationProposalRequest(PrepareRequest):
     preview_id: UUID
     approval: Annotated[
         str,
@@ -322,11 +330,21 @@ class ConsolidationSaveRequest(PrepareRequest):
     proposal: dict[str, JsonValue]
 
 
+class ConsolidationSaveRequest(ConsolidationProposalRequest):
+    action: Literal["save"]
+
+
+class ConsolidationApplyRequest(ConsolidationProposalRequest, ConsolidationAssignmentRequest):
+    action: Literal["apply"]
+
+
 type ConsolidationBody = Annotated[
     ConsolidationPrepareRequest
+    | ConsolidationBeginApplyRequest
     | ConsolidationToolRequest
     | ConsolidationValidateRequest
-    | ConsolidationSaveRequest,
+    | ConsolidationSaveRequest
+    | ConsolidationApplyRequest,
     Field(discriminator="action"),
 ]
 CONSOLIDATION_BODY = TypeAdapter[ConsolidationBody](ConsolidationBody)
@@ -550,6 +568,17 @@ def create_capture_server(
         def consolidate(self, body: bytes) -> tuple[int, object]:
             try:
                 request = CONSOLIDATION_BODY.validate_json(body)
+                if isinstance(request, ConsolidationBeginApplyRequest):
+                    started = prepare_capture_apply(
+                        engine,
+                        source=source,
+                        conversation_ids=request.conversation_ids,
+                        processing_day=request.processing_day,
+                        preview_id=request.preview_id,
+                        ambiguity_ids=request.ambiguity_ids,
+                        signing_key=consolidation_key,
+                    )
+                    return (204, None) if started is None else (200, started)
                 if isinstance(request, ConsolidationPrepareRequest):
                     prepared = prepare_capture_consolidation(
                         engine,
@@ -575,8 +604,10 @@ def create_capture_server(
                         query_embedding=request.query_embedding,
                         embedding_config=request.embedding_config,
                     )
-                if isinstance(request, ConsolidationSaveRequest):
-                    if approval_signing_key is None:
+                if isinstance(request, ConsolidationSaveRequest | ConsolidationApplyRequest):
+                    direct = isinstance(request, ConsolidationApplyRequest)
+                    key = approval_signing_key or (consolidation_key if direct else None)
+                    if key is None:
                         return 503, {"error": "consolidation_save_disabled"}
                     return 200, save_capture_consolidation(
                         engine,
@@ -586,7 +617,8 @@ def create_capture_server(
                         preview_id=request.preview_id,
                         approval=request.approval,
                         proposal=request.proposal,
-                        approval_signing_key=approval_signing_key,
+                        approval_signing_key=key,
+                        apply_ambiguity_ids=request.ambiguity_ids if direct else None,
                     )
                 return 200, validate_capture_consolidation(
                     engine,

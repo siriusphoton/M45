@@ -337,10 +337,18 @@ uv run --no-sync python scripts/trial_consolidation.py 2026-10-01
 Add `--save` to generate and commit a proposal. Apply migrations first. The runner
 requires the trial database/login and configured OpenAI model; hybrid evidence
 search also needs the configured local embedding service. It supplies the full
-processing day's messages as context while assigning only unreviewed IDs. Account
-revisions, ambiguities and exact reviewed-message membership commit together.
-Unsupported merge/split notes reject the save. A fully reviewed day skips model
-work unless an open ambiguity is explicitly selected for reconsideration:
+processing day's messages as context while assigning only unreviewed IDs. Supported
+merges and splits use `account_replacements` alongside complete proposed account
+bodies. Replacements, new account IDs, revisions, ambiguities and exact
+reviewed-message membership commit together. Unsupported `merge_split_notes`
+reject the save.
+
+By default, reading an old account ID follows the continuing account after a merge,
+or returns a notice and successor IDs after a split. An explicit revision read
+returns the original body.
+
+A fully reviewed day skips model work unless an open ambiguity is explicitly
+selected for reconsideration:
 
 ```sh
 DATABASE_URL=postgresql+psycopg://m45_trial:m45_trial@127.0.0.1:5432/m45_trial \

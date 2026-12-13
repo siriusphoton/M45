@@ -1,6 +1,6 @@
 import json
 from datetime import date
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from langchain_core.messages import ToolMessage
@@ -13,15 +13,24 @@ from m45.consolidation import (
     AmbiguityResolution,
     ConsolidationProposal,
     ProposedAccount,
+    ProposedAccountReplacement,
     ProposedEntry,
     ProposedLink,
 )
-from m45.consolidation_runs import ConsolidationRun, ReviewedSource, save_consolidation
+from m45.consolidation_runs import (
+    ConsolidationResult,
+    ConsolidationRun,
+    ReviewedSource,
+    save_consolidation,
+)
 from m45.memory_accounts import (
     AccountLink,
     CitedEntry,
     MemoryAccount,
+    MemoryAccountReplacement,
+    MemoryAccountRevision,
     append_memory_account_revision,
+    load_memory_account,
     load_memory_account_revision,
 )
 from m45.memory_ambiguities import MemoryAmbiguity
@@ -280,3 +289,150 @@ def test_reconsideration_resolves_with_reviewed_evidence_and_rolls_back_together
     reviewed = session.get(ReviewedSource, outcome_id)
     assert reviewed is not None and reviewed.consolidation_id == prior_run_id
     assert session.scalar(select(func.count()).select_from(ReviewedSource)) == 1
+
+
+def test_consolidation_replacements_save_together_preserve_history_and_replay(
+    session: Session,
+) -> None:
+    source = capture_source_message(
+        session,
+        source="discord",
+        conversation_id="consolidation-replacement-test",
+        message_id="context",
+        role="user",
+        content="Mira has a duplicate profile; work and family need separate accounts.",
+    )
+    source_id = source.id
+    source_content = source.content
+    source_ids = frozenset({source_id})
+    accounts = [MemoryAccount(kind="scoped_understanding") for _ in range(3)]
+    session.add_all(accounts)
+    session.flush()
+    duplicate, person, combined = accounts
+    for account, title in zip(accounts, ("Duplicate", "Mira", "Work and family"), strict=True):
+        append_memory_account_revision(
+            session,
+            account_id=account.id,
+            base_revision_number=0,
+            title=title,
+            entries=[CitedEntry(source_content, source_ids)],
+        )
+    duplicate_id, person_id, combined_id = duplicate.id, person.id, combined.id
+    reads = [
+        ToolMessage(
+            name="read_memory_account",
+            tool_call_id=f"read-{account.id}",
+            content=json.dumps(load_memory_account(session, account_id=account.id)),
+        )
+        for account in accounts
+    ]
+    proposal = ConsolidationProposal(
+        accounts=[
+            ProposedAccount(
+                key=key,
+                account_id=account_id,
+                base_revision_number=base_revision,
+                kind="scoped_understanding",
+                title=title,
+                entries=[ProposedEntry(content=title, source_message_ids=[source_id])],
+                links=[ProposedLink(target="person", role="about")] if key == "work" else [],
+                reason="Preserve the supported understanding in its appropriate account.",
+            )
+            for key, account_id, base_revision, title in (
+                ("person", person_id, 1, "Mira, including the duplicate profile"),
+                ("work", None, None, "Work context"),
+                ("family", None, None, "Family context"),
+            )
+        ],
+        account_replacements=[
+            ProposedAccountReplacement(
+                account_id=duplicate_id,
+                base_revision_number=1,
+                replacement_keys=["person"],
+                source_message_ids=[source_id],
+                reason="Both profiles describe Mira.",
+            ),
+            ProposedAccountReplacement(
+                account_id=combined_id,
+                base_revision_number=1,
+                replacement_keys=["work", "family"],
+                source_message_ids=[source_id],
+                reason="Maintain work and family independently.",
+            ),
+        ],
+        ambiguities=[],
+        merge_split_notes=[],
+        limitations=[],
+    )
+
+    def save(consolidation_id: UUID) -> ConsolidationResult:
+        return save_consolidation(
+            session,
+            consolidation_id=consolidation_id,
+            processing_day=date(2026, 10, 1),
+            proposal=proposal,
+            reviewed_source_ids=source_ids,
+            initial_source_ids=source_ids,
+            investigation_messages=reads,
+        )
+
+    # The split source changed after investigation; failure must undo the earlier merge too.
+    append_memory_account_revision(
+        session,
+        account_id=combined_id,
+        base_revision_number=1,
+        title="Updated work and family",
+        entries=[CitedEntry(source_content, source_ids)],
+    )
+    rejected_id = uuid4()
+    with pytest.raises(ValueError, match="changed"), session.begin_nested():
+        save(rejected_id)
+    session.expire_all()
+    assert session.get(ConsolidationRun, rejected_id) is None
+    assert session.get(ReviewedSource, source_id) is None
+    assert session.scalar(select(func.count()).select_from(MemoryAccount)) == 3
+    assert session.scalar(select(func.count()).select_from(MemoryAccountRevision)) == 4
+    assert session.scalar(select(func.count()).select_from(MemoryAccountReplacement)) == 0
+
+    proposal.account_replacements[1].base_revision_number = 2
+    reads.append(
+        ToolMessage(
+            name="read_memory_account",
+            tool_call_id="read-updated-combined",
+            content=json.dumps(load_memory_account(session, account_id=combined_id)),
+        )
+    )
+    consolidation_id = uuid4()
+    saved = save(consolidation_id)
+    session.expunge_all()
+    assert save(consolidation_id) == saved
+    work_id = saved["accounts"]["work"]["account_id"]
+    family_id = saved["accounts"]["family"]["account_id"]
+    assert saved.get("account_replacements") == [
+        {
+            "account_id": operation.account_id,
+            "base_revision_number": operation.base_revision_number,
+            "replacement_account_ids": [
+                saved["accounts"][key]["account_id"] for key in operation.replacement_keys
+            ],
+            "source_message_ids": [source_id],
+            "reason": operation.reason,
+        }
+        for operation in proposal.account_replacements
+    ]
+    merged = load_memory_account(session, account_id=duplicate_id)
+    assert merged["account_id"] == person_id and merged["revision_number"] == 2
+    assert load_memory_account(session, account_id=combined_id) == {
+        "account_id": combined_id,
+        "requested_account_id": combined_id,
+        "status": "split",
+        "replacement_account_ids": sorted([work_id, family_id]),
+    }
+    historical = load_memory_account(session, account_id=combined_id, revision_number=1)
+    assert historical["entries"] == [{"content": source_content, "source_message_ids": [source_id]}]
+    work = load_memory_account_revision(session, account_id=work_id)
+    assert work is not None and work.links == (AccountLink(person_id, "about"),)
+    assert session.scalar(select(func.count()).select_from(MemoryAccountRevision)) == 7
+    assert session.scalar(select(func.count()).select_from(MemoryAccountReplacement)) == 3
+    reviewed = session.get(ReviewedSource, source_id)
+    assert reviewed is not None and reviewed.consolidation_id == consolidation_id

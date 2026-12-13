@@ -143,10 +143,12 @@ class AnchorPayload(BaseModel):
     before: AwareDatetime
     ambiguity_ids: tuple[int, ...]
     snapshot: str
+    apply_digest: str | None = None
 
 
 class ReceiptPayload(BaseModel):
     run_id: UUID
+    anchor_digest: str
     grant: ReadGrant
 
 
@@ -288,6 +290,8 @@ def _snapshot(
 def _model_proposal_schema() -> dict[str, object]:
     """Advertise the canonical proposal shape with lossless string IDs."""
     schema = ConsolidationProposal.model_json_schema()
+    schema["properties"].pop("account_replacements")
+    schema["$defs"].pop("ProposedAccountReplacement")
 
     def convert(node: dict[str, Any], field: str = "") -> None:
         if node.get("type") == "integer" and field != "base_revision_number":
@@ -351,31 +355,56 @@ def _proposal_ids(value: object, *, encode: bool, field: str = "") -> object:
     return value
 
 
-def prepare_capture_consolidation(
-    engine: Engine,
+def _assigned_ids(ambiguity_ids: tuple[str, ...]) -> frozenset[int]:
+    return frozenset(int(ROW_ID.validate_python(id_)) for id_ in ambiguity_ids)
+
+
+def _apply_request_digest(preview_id: UUID, scope_digest: str, assigned_ids: frozenset[int]) -> str:
+    return _fingerprint(
+        ["direct-consolidation", str(preview_id), scope_digest, sorted(assigned_ids)]
+    )
+
+
+def _lock_consolidation(session: Session, preview_id: UUID) -> None:
+    lock_id = int.from_bytes(
+        sha256(b"capture-consolidation:" + preview_id.bytes).digest()[:8],
+        byteorder="big",
+        signed=True,
+    )
+    session.connection(execution_options={"isolation_level": "READ COMMITTED"})
+    session.execute(select(func.pg_advisory_xact_lock(lock_id)))
+
+
+def _receipt_cutoff(session: Session) -> datetime:
+    cutoff = session.scalar(select(func.statement_timestamp(type_=DateTime(timezone=True))))
+    if not isinstance(cutoff, datetime) or cutoff.utcoffset() is None:
+        raise RuntimeError("expected an aware database receipt cutoff")
+    return cutoff
+
+
+def _prepare_review(
+    session: Session,
     *,
     source: str,
     conversation_ids: tuple[str, ...],
     processing_day: date,
-    ambiguity_ids: tuple[str, ...] = (),
+    assigned_ids: frozenset[int],
     signing_key: bytes,
+    preview_id: UUID,
+    apply_digest: str | None = None,
 ) -> ConsolidationPreparation | None:
-    """Read the day's review batch without saving any preview or coverage."""
-    assigned = frozenset(int(ROW_ID.validate_python(id_)) for id_ in ambiguity_ids)
-    with Session(engine) as session:
-        cutoff = session.scalar(select(func.now(type_=DateTime(timezone=True))))
-        if not isinstance(cutoff, datetime) or cutoff.utcoffset() is None:
-            raise RuntimeError("expected an aware database transaction time")
-        scope = ConsolidationScope(source, conversation_ids, cutoff)
-        snapshot = _snapshot(session, scope, processing_day, assigned)
-    if not snapshot.membership["pending_source_message_ids"] and not assigned:
+    cutoff = _receipt_cutoff(session)
+    scope = ConsolidationScope(source, conversation_ids, cutoff)
+    snapshot = _snapshot(session, scope, processing_day, assigned_ids)
+    if not snapshot.membership["pending_source_message_ids"] and not assigned_ids:
         return None
     payload = AnchorPayload(
-        run_id=uuid4(),
+        run_id=preview_id,
         scope=_scope_fingerprint(source, conversation_ids, processing_day),
         before=cutoff,
-        ambiguity_ids=tuple(sorted(assigned)),
+        ambiguity_ids=tuple(sorted(assigned_ids)),
         snapshot=snapshot.fingerprint(),
+        apply_digest=apply_digest,
     )
     anchor = _signed(payload, signing_key, "anchor")
     if len(anchor) > MAX_CONSOLIDATION_ANCHOR:
@@ -389,6 +418,64 @@ def prepare_capture_consolidation(
     }
     _check_size(response, MAX_CONSOLIDATION_RESPONSE_BYTES)
     return response
+
+
+def prepare_capture_consolidation(
+    engine: Engine,
+    *,
+    source: str,
+    conversation_ids: tuple[str, ...],
+    processing_day: date,
+    ambiguity_ids: tuple[str, ...] = (),
+    signing_key: bytes,
+) -> ConsolidationPreparation | None:
+    """Read the day's review batch without saving any preview or coverage."""
+    with Session(engine) as session:
+        return _prepare_review(
+            session,
+            source=source,
+            conversation_ids=conversation_ids,
+            processing_day=processing_day,
+            assigned_ids=_assigned_ids(ambiguity_ids),
+            signing_key=signing_key,
+            preview_id=uuid4(),
+        )
+
+
+def prepare_capture_apply(
+    engine: Engine,
+    *,
+    source: str,
+    conversation_ids: tuple[str, ...],
+    processing_day: date,
+    preview_id: UUID,
+    ambiguity_ids: tuple[str, ...],
+    signing_key: bytes,
+) -> ConsolidationPreparation | ConsolidationSave | None:
+    """Return a finished apply command or prepare its investigation."""
+    assigned_ids = _assigned_ids(ambiguity_ids)
+    scope_digest = _scope_fingerprint(source, conversation_ids, processing_day)
+    request_digest = _apply_request_digest(preview_id, scope_digest, assigned_ids)
+    with Session(engine) as session, session.begin():
+        _lock_consolidation(session, preview_id)
+        try:
+            saved = lookup_consolidation(session, preview_id, request_digest)
+        except ValueError as exc:
+            raise ConsolidationConflict("consolidation command conflicts with a saved run") from exc
+        if saved is not None:
+            response = _saved_response(preview_id, saved)
+            _check_size(response, MAX_CONSOLIDATION_RESPONSE_BYTES)
+            return response
+        return _prepare_review(
+            session,
+            source=source,
+            conversation_ids=conversation_ids,
+            processing_day=processing_day,
+            assigned_ids=assigned_ids,
+            signing_key=signing_key,
+            preview_id=preview_id,
+            apply_digest=request_digest,
+        )
 
 
 def run_capture_consolidation_tool(
@@ -426,7 +513,11 @@ def run_capture_consolidation_tool(
         )
         grant = {"references": evidence["references"]} if evidence["references"] else {}
     receipt = (
-        _signed(ReceiptPayload(run_id=payload.run_id, grant=grant), signing_key, "receipt")
+        _signed(
+            ReceiptPayload(run_id=payload.run_id, anchor_digest=_fingerprint(anchor), grant=grant),
+            signing_key,
+            "receipt",
+        )
         if any(grant.values())
         else None
     )
@@ -444,11 +535,17 @@ def _validated_proposal(proposal: dict[str, object]) -> ConsolidationProposal:
             raise ValueError("invalid proposal key")
     except ValueError as exc:
         raise ConsolidationConflict("invalid consolidation proposal") from exc
+    if candidate.account_replacements:
+        raise ConsolidationConflict("memory account identity changes require review")
     return candidate
 
 
+def _proposal_payload(candidate: ConsolidationProposal) -> dict[str, object]:
+    return candidate.model_dump(exclude={"account_replacements"})
+
+
 def _read_investigation(
-    run_id: UUID, tool_reads: tuple[str, ...], signing_key: bytes
+    run_id: UUID, anchor: str, tool_reads: tuple[str, ...], signing_key: bytes
 ) -> InvestigationEvidence:
     if len(tool_reads) > MAX_CONSOLIDATION_TOOL_CALLS:
         raise ConsolidationLimit("consolidation exceeded its tool read limit")
@@ -457,11 +554,12 @@ def _read_investigation(
     questions: set[int] = set()
     versions: dict[tuple[int, int], AccountVersion] = {}
     observed_heads: dict[int, int] = {}
+    anchor_digest = _fingerprint(anchor)
     for token in set(tool_reads):
         receipt = _verified(
             token, signing_key, "receipt", MAX_CONSOLIDATION_TOOL_BYTES, ReceiptPayload
         )
-        if receipt.run_id != run_id:
+        if receipt.run_id != run_id or receipt.anchor_digest != anchor_digest:
             raise ConsolidationConflict("the investigation belongs to a different preview")
         grant = receipt.grant
         references.update(grant.get("references", []))
@@ -553,7 +651,7 @@ def validate_capture_consolidation(
     payload = _anchor(anchor, signing_key, source, conversation_ids, processing_day)
     scope = ConsolidationScope(source, conversation_ids, payload.before)
     candidate = _validated_proposal(proposal)
-    investigation = _read_investigation(payload.run_id, tool_reads, signing_key)
+    investigation = _read_investigation(payload.run_id, anchor, tool_reads, signing_key)
     with Session(engine) as session:
         snapshot = _validate_review(
             session,
@@ -565,15 +663,20 @@ def validate_capture_consolidation(
         )
     response: ConsolidationPreview = {
         **snapshot.membership,
-        "proposal": cast(dict[str, object], _proposal_ids(candidate.model_dump(), encode=True)),
+        "proposal": cast(
+            dict[str, object], _proposal_ids(_proposal_payload(candidate), encode=True)
+        ),
     }
-    if approval_signing_key is not None:
+    approval_key = approval_signing_key
+    if payload.apply_digest is not None and approval_key is None:
+        approval_key = signing_key
+    if approval_key is not None:
         approval = ReviewApproval(
             anchor=payload,
-            proposal_digest=_fingerprint(candidate.model_dump()),
+            proposal_digest=_fingerprint(_proposal_payload(candidate)),
             investigation=investigation,
         )
-        proof = _signed(approval, approval_signing_key, "approval")
+        proof = _signed(approval, approval_key, "approval")
         if len(proof) > MAX_CONSOLIDATION_APPROVAL:
             raise ConsolidationLimit("consolidation approval exceeds the evidence limit")
         response.update(preview_id=str(payload.run_id), approval=proof)
@@ -632,23 +735,25 @@ def save_capture_consolidation(
     approval: str,
     proposal: dict[str, object],
     approval_signing_key: bytes,
+    apply_ambiguity_ids: tuple[str, ...] | None = None,
 ) -> ConsolidationSave:
     """Apply the reviewed proposal and its exact coverage in a single transaction."""
     if len(approval) > MAX_CONSOLIDATION_APPROVAL:
         raise ConsolidationLimit("consolidation approval exceeds the evidence limit")
     candidate = _validated_proposal(proposal)
-    candidate_digest = _fingerprint(candidate.model_dump())
+    candidate_digest = _fingerprint(_proposal_payload(candidate))
     scope_digest = _scope_fingerprint(source, conversation_ids, processing_day)
-    request_digest = _fingerprint([str(preview_id), scope_digest, approval, candidate_digest])
-    lock_id = int.from_bytes(
-        sha256(b"capture-consolidation:" + preview_id.bytes).digest()[:8],
-        byteorder="big",
-        signed=True,
+    direct_digest = (
+        _apply_request_digest(preview_id, scope_digest, _assigned_ids(apply_ambiguity_ids))
+        if apply_ambiguity_ids is not None
+        else None
+    )
+    request_digest = direct_digest or _fingerprint(
+        [str(preview_id), scope_digest, approval, candidate_digest]
     )
     try:
         with Session(engine) as session, session.begin():
-            session.connection(execution_options={"isolation_level": "READ COMMITTED"})
-            session.execute(select(func.pg_advisory_xact_lock(lock_id)))
+            _lock_consolidation(session, preview_id)
             saved = lookup_consolidation(session, preview_id, request_digest)
             if saved is None:
                 verified = _verified(
@@ -662,16 +767,13 @@ def save_capture_consolidation(
                     verified.anchor.run_id != preview_id
                     or verified.anchor.scope != scope_digest
                     or verified.proposal_digest != candidate_digest
+                    or verified.anchor.apply_digest != direct_digest
                 ):
                     raise ConsolidationConflict(
                         "consolidation proposal differs from the reviewed preview"
                     )
                 _verify_current_accounts(session, verified)
-                cutoff = session.scalar(
-                    select(func.statement_timestamp(type_=DateTime(timezone=True)))
-                )
-                if not isinstance(cutoff, datetime) or cutoff.utcoffset() is None:
-                    raise RuntimeError("expected an aware database receipt cutoff")
+                cutoff = _receipt_cutoff(session)
                 if cutoff < verified.anchor.before:
                     raise ConsolidationConflict("consolidation receipt cutoff changed")
                 snapshot = _validate_review(

@@ -17,6 +17,7 @@ from m45.memory_accounts import (
     CitedEntry,
     MemoryAccount,
     append_memory_account_revision,
+    replace_memory_account,
 )
 from m45.memory_ambiguities import MemoryAmbiguity
 from m45.source_history import SourceMessage
@@ -34,10 +35,19 @@ class SavedResolution(TypedDict):
     source_message_ids: list[int]
 
 
+class SavedAccountReplacement(TypedDict):
+    account_id: int
+    base_revision_number: int
+    replacement_account_ids: list[int]
+    source_message_ids: list[int]
+    reason: str
+
+
 class ConsolidationResult(TypedDict):
     accounts: dict[str, SavedAccount]
     ambiguity_ids: list[int]
     resolutions: NotRequired[list[SavedResolution]]
+    account_replacements: NotRequired[list[SavedAccountReplacement]]
 
 
 class ConsolidationRun(Base):
@@ -146,6 +156,8 @@ def apply_verified_consolidation(
         related_ids.update(ref for ref in ambiguity.related_account_refs if isinstance(ref, int))
     for resolution in proposal.resolutions:
         source_ids.update(resolution.source_message_ids)
+    for replacement in proposal.account_replacements:
+        source_ids.update(replacement.source_message_ids)
     existing_sources = set(
         session.scalars(select(SourceMessage.id).where(SourceMessage.id.in_(source_ids)))
     )
@@ -198,6 +210,25 @@ def apply_verified_consolidation(
             "reason": account.reason,
         }
 
+    saved_replacements: list[SavedAccountReplacement] = []
+    for replacement in proposal.account_replacements:
+        replacement_ids = sorted(account_ids[key] for key in replacement.replacement_keys)
+        replace_memory_account(
+            session,
+            account_id=replacement.account_id,
+            base_revision_number=replacement.base_revision_number,
+            replacement_account_ids=replacement_ids,
+        )
+        saved_replacements.append(
+            {
+                "account_id": replacement.account_id,
+                "base_revision_number": replacement.base_revision_number,
+                "replacement_account_ids": replacement_ids,
+                "source_message_ids": sorted(set(replacement.source_message_ids)),
+                "reason": replacement.reason,
+            }
+        )
+
     ambiguities = [
         MemoryAmbiguity(
             description=ambiguity.description,
@@ -232,6 +263,7 @@ def apply_verified_consolidation(
 
     result: ConsolidationResult = {
         "accounts": saved_accounts,
+        "account_replacements": saved_replacements,
         "ambiguity_ids": [ambiguity.id for ambiguity in ambiguities],
         "resolutions": [
             {

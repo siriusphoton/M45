@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from m45.agent import create_configured_chat_model
 from m45.config import load_settings
 from m45.consolidation import (
-    CONSOLIDATION_PROMPT,
+    TRIAL_CONSOLIDATION_PROMPT,
     ConsolidationProposal,
     consolidation_evidence,
     validate_proposal_references,
@@ -133,7 +133,7 @@ async def main(
                 create_memory_ambiguity_search_tool(engine),
                 create_memory_ambiguity_read_tool(engine),
             ],
-            system_prompt=CONSOLIDATION_PROMPT,
+            system_prompt=TRIAL_CONSOLIDATION_PROMPT,
             response_format=ProviderStrategy(ConsolidationProposal, strict=True),
             middleware=middleware,
             name="trial_consolidation",

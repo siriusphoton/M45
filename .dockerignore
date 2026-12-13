@@ -1,0 +1,14 @@
+**
+!Dockerfile
+!.dockerignore
+!README.md
+!pyproject.toml
+!uv.lock
+!alembic.ini
+!src/
+!src/**
+!migrations/
+!migrations/**
+**/.env*
+**/__pycache__/
+**/*.py[cod]
