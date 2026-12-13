@@ -616,7 +616,7 @@ def create_capture_server(
                         processing_day=request.processing_day,
                         preview_id=request.preview_id,
                         approval=request.approval,
-                        proposal=request.proposal,
+                        proposal=dict[str, object](request.proposal),
                         approval_signing_key=key,
                         apply_ambiguity_ids=request.ambiguity_ids if direct else None,
                     )
@@ -626,7 +626,7 @@ def create_capture_server(
                     conversation_ids=request.conversation_ids,
                     processing_day=request.processing_day,
                     anchor=request.anchor,
-                    proposal=request.proposal,
+                    proposal=dict[str, object](request.proposal),
                     tool_reads=request.tool_reads,
                     signing_key=consolidation_key,
                     approval_signing_key=approval_signing_key,

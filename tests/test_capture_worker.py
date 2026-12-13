@@ -540,7 +540,7 @@ def test_consolidation_worker_authenticates_bounds_and_keeps_preview_read_only(
     path = "/consolidation"
     day = {"conversation_ids": ["123"], "processing_day": "2026-12-10"}
     prepare = {**day, "action": "prepare"}
-    proposal = {
+    proposal: dict[str, object] = {
         "accounts": [],
         "ambiguities": [],
         "resolutions": [],
@@ -557,12 +557,13 @@ def test_consolidation_worker_authenticates_bounds_and_keeps_preview_read_only(
             assert send_worker(
                 port, path, b"", declared_length=MAX_CONSOLIDATION_REQUEST_BYTES + 1
             ) == (413, {"error": "request_too_large"})
-            for malformed in (
+            malformed_requests: tuple[dict[str, object], ...] = (
                 {**day, "action": "save", "proposal": proposal},
                 {**prepare, "ambiguity_ids": ["1", "1"]},
                 {**prepare, "ambiguity_ids": ["0"]},
                 {**prepare, "conversation_ids": ["123", "123"]},
-            ):
+            )
+            for malformed in malformed_requests:
                 assert send_worker(port, path, malformed) == (400, {"error": "invalid_request"})
             assert send_worker(port, path, prepare) == (204, None)
             status, receipt = send_capture(port, capture)
@@ -570,11 +571,12 @@ def test_consolidation_worker_authenticates_bounds_and_keeps_preview_read_only(
             status, prepared = send_worker(port, path, prepare)
             assert status == 200
             assert isinstance(prepared, dict)
-            assert prepared["pending_source_message_ids"] == [receipt["id"]]
-            validate = {
+            payload = cast(dict[str, object], prepared)
+            assert payload["pending_source_message_ids"] == [receipt["id"]]
+            validate: dict[str, object] = {
                 **day,
                 "action": "validate",
-                "anchor": prepared["anchor"],
+                "anchor": payload["anchor"],
                 "proposal": proposal,
                 "tool_reads": [],
             }
@@ -605,7 +607,7 @@ def test_consolidation_worker_authenticates_bounds_and_keeps_preview_read_only(
 def test_consolidation_worker_saves_the_exact_preview_after_restart(engine: Engine) -> None:
     path = "/consolidation"
     day = {"conversation_ids": ["123"], "processing_day": "2026-12-10"}
-    proposal = {
+    proposal: dict[str, object] = {
         "accounts": [],
         "ambiguities": [],
         "resolutions": [],
@@ -622,28 +624,30 @@ def test_consolidation_worker_saves_the_exact_preview_after_restart(engine: Engi
             source_id = int(receipt["id"])
             status, prepared = send_worker(port, path, {**day, "action": "prepare"})
             assert status == 200 and isinstance(prepared, dict)
+            prepared_payload = cast(dict[str, object], prepared)
             status, preview = send_worker(
                 port,
                 path,
                 {
                     **day,
                     "action": "validate",
-                    "anchor": prepared["anchor"],
+                    "anchor": prepared_payload["anchor"],
                     "tool_reads": [],
                     "proposal": proposal,
                 },
             )
             assert status == 200 and isinstance(preview, dict)
-            assert preview["proposal"] == proposal
-            preview_id = preview["preview_id"]
+            reviewed = cast(dict[str, object], preview)
+            assert reviewed["proposal"] == proposal
+            preview_id = reviewed["preview_id"]
             assert isinstance(preview_id, str)
             run_id = UUID(preview_id)
-            save = {
+            save: dict[str, object] = {
                 **day,
                 "action": "save",
                 "preview_id": preview_id,
-                "approval": preview["approval"],
-                "proposal": preview["proposal"],
+                "approval": reviewed["approval"],
+                "proposal": reviewed["proposal"],
             }
         with Session(engine) as session:
             assert session.get(ConsolidationRun, run_id) is None
