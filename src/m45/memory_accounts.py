@@ -319,11 +319,30 @@ def append_memory_account_revision(
     return revision
 
 
+def current_account_revision_eligibility(
+    before: datetime | None = None,
+) -> ColumnElement[bool]:
+    """Select each account's latest revision at the given receipt cutoff."""
+    newer = aliased(MemoryAccountRevision)
+    latest = select(newer.id).where(
+        newer.account_id == MemoryAccountRevision.account_id,
+        newer.revision_number > MemoryAccountRevision.revision_number,
+    )
+    no_newer_revision = ~latest.exists()
+    if before is not None:
+        no_newer_revision = (MemoryAccountRevision.created_at < before) & ~latest.where(
+            newer.created_at < before
+        ).exists()
+    return no_newer_revision
+
+
 def find_memory_accounts(
     session: Session,
     *,
     query: str,
     limit: int = 5,
+    before: datetime | None = None,
+    eligibility: ColumnElement[bool] | None = None,
 ) -> list[dict[str, object]]:
     """Rank current accounts by distinct query terms found in their title and entries."""
     query = query.strip()
@@ -342,16 +361,6 @@ def find_memory_accounts(
     )
     if not terms:
         return []
-
-    newer = aliased(MemoryAccountRevision)
-    no_newer_revision = (
-        ~select(newer.id)
-        .where(
-            newer.account_id == MemoryAccountRevision.account_id,
-            newer.revision_number > MemoryAccountRevision.revision_number,
-        )
-        .exists()
-    )
 
     current = (
         select(
@@ -373,10 +382,12 @@ def find_memory_accounts(
             MemoryAccountRevision.account_id == MemoryAccount.id,
         )
         .outerjoin(MemoryEntry, MemoryEntry.account_revision_id == MemoryAccountRevision.id)
-        .where(no_newer_revision)
+        .where(current_account_revision_eligibility(before))
         .group_by(MemoryAccount.id, MemoryAccountRevision.id)
-        .subquery()
     )
+    if eligibility is not None:
+        current = current.where(eligibility)
+    current = current.subquery()
 
     score: ColumnElement[int] = literal(0)
     for term in terms:

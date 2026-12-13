@@ -1,6 +1,6 @@
 import asyncio
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -67,6 +67,68 @@ def test_daily_source_messages_respect_window_sources_and_cutoff(
     )
 
     assert [message.message_id for message in morning_messages] == ["start"]
+
+
+def test_late_kiln_source_uses_original_day_and_exclusive_receipt_cutoff(session: Session) -> None:
+    original_day = date(2026, 12, 10)
+    next_day = date(2026, 12, 11)
+    boundary = datetime.fromisoformat("2026-12-11T05:00:00+05:30")
+    receipt = boundary + timedelta(seconds=2)
+    source = "kiln:00000000-0000-0000-0000-000000000001"
+    early = capture_source_message(
+        session,
+        source=source,
+        conversation_id="1",
+        message_id="11",
+        role="user",
+        content="I sent this just before the day boundary.",
+        source_committed_at=boundary - timedelta(seconds=1),
+    )
+    early.captured_at = receipt
+    later = capture_source_message(
+        session,
+        source=source,
+        conversation_id="1",
+        message_id="12",
+        role="assistant",
+        content="The answer committed on the next day.",
+        source_committed_at=boundary,
+    )
+    later.captured_at = receipt
+    session.flush()
+
+    assert (
+        load_daily_source_messages(
+            session, processing_day=original_day, eligible_sources=(source,), before=receipt
+        )
+        == []
+    )
+    after_receipt = receipt + timedelta(microseconds=1)
+    assert load_daily_source_messages(
+        session, processing_day=original_day, eligible_sources=(source,), before=after_receipt
+    ) == [early]
+    assert load_daily_source_messages(
+        session, processing_day=next_day, eligible_sources=(source,), before=after_receipt
+    ) == [later]
+
+    with pytest.raises(ValueError):
+        append_daily_log_revision(
+            session,
+            processing_day=original_day,
+            base_revision_number=0,
+            content="Cutoff equals first receipt.",
+            as_of=receipt,
+            source_message_ids={early.id},
+        )
+    saved = append_daily_log_revision(
+        session,
+        processing_day=original_day,
+        base_revision_number=0,
+        content="The original message committed on this day.",
+        as_of=after_receipt,
+        source_message_ids={early.id},
+    )
+    assert saved.processing_day == original_day
 
 
 @pytest.mark.parametrize("instructions_last", [False, True])

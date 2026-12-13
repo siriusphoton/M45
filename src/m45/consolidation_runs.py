@@ -88,11 +88,9 @@ def save_consolidation(
     proposal_hash = hashlib.sha256(
         json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()
-    saved = session.get(ConsolidationRun, consolidation_id)
-    if saved is not None:
-        if saved.proposal_hash != proposal_hash:
-            raise ValueError("consolidation ID was already used for different data")
-        return saved.result
+    stored_result = lookup_consolidation(session, consolidation_id, proposal_hash)
+    if stored_result is not None:
+        return stored_result
 
     validate_proposal_references(
         proposal,
@@ -100,6 +98,40 @@ def save_consolidation(
         investigation_messages=investigation_messages,
         initial_ambiguities=initial_ambiguities,
     )
+    return apply_verified_consolidation(
+        session,
+        consolidation_id=consolidation_id,
+        processing_day=processing_day,
+        proposal=proposal,
+        reviewed_source_ids=reviewed_source_ids,
+        initial_source_ids=initial_source_ids,
+        proposal_hash=proposal_hash,
+    )
+
+
+def lookup_consolidation(
+    session: Session, consolidation_id: UUID, proposal_hash: str
+) -> ConsolidationResult | None:
+    """Return the completed outcome only for the same run and payload."""
+    saved = session.get(ConsolidationRun, consolidation_id)
+    if saved is None:
+        return None
+    if saved.proposal_hash != proposal_hash:
+        raise ValueError("consolidation ID was already used for different data")
+    return saved.result
+
+
+def apply_verified_consolidation(
+    session: Session,
+    *,
+    consolidation_id: UUID,
+    processing_day: date,
+    proposal: ConsolidationProposal,
+    reviewed_source_ids: frozenset[int],
+    initial_source_ids: frozenset[int],
+    proposal_hash: str,
+) -> ConsolidationResult:
+    """Apply already authorized evidence in the caller's transaction."""
     if proposal.merge_split_notes:
         raise ValueError("merge/split proposals need review before they can be saved")
     if not reviewed_source_ids <= initial_source_ids:

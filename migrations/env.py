@@ -2,6 +2,7 @@ from logging.config import fileConfig
 
 from alembic import context
 
+from m45 import capture_recall_state as capture_recall_state
 from m45 import consolidation_runs as consolidation_runs
 from m45 import daily_log as daily_log
 from m45 import interaction_instructions as interaction_instructions

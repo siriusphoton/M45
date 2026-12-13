@@ -55,6 +55,7 @@ build-backend = "uv_build"
 
 [project.scripts]
 m45-discord = "m45.discord_bot:main"
+m45-capture = "m45.capture_worker:main"
 
 [project.optional-dependencies]
 observability = [

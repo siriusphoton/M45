@@ -10,6 +10,7 @@ from m45.daily_log import DailyLogRevision
 from m45.search_index import (
     SearchPassage,
     embed_daily_log_passages,
+    list_source_neighbors,
     read_daily_log_page,
     read_source_message_page,
     replace_daily_log_passages,
@@ -394,6 +395,50 @@ def test_source_read_pages_preserve_original_text_and_attribution(session: Sessi
     assert first.metadata["conversation_id"] == "phone"
     with pytest.raises(ValueError, match="limit"):
         read_source_message_page(session, source_message_id=message.id, limit=3001)
+
+
+def test_kiln_read_and_browse_keep_source_order_and_receipt_attribution(session: Session) -> None:
+    source = "kiln:00000000-0000-0000-0000-000000000001"
+    near_cutoff = datetime.fromisoformat("2026-12-11T04:59:59+05:30")
+    cutoff = datetime.fromisoformat("2026-12-11T05:00:00+05:30")
+    late_receipt = datetime.fromisoformat("2026-12-11T05:01:00+05:30")
+    next_entry = capture_source_message(
+        session,
+        source=source,
+        conversation_id="1",
+        message_id="12",
+        role="assistant",
+        content="The next entry arrived promptly.",
+        source_committed_at=cutoff,
+    )
+    next_entry.captured_at = cutoff
+    late_entry = capture_source_message(
+        session,
+        source=source,
+        conversation_id="1",
+        message_id="11",
+        role="user",
+        content="The earlier entry arrived later.",
+        source_committed_at=near_cutoff,
+    )
+    late_entry.captured_at = late_receipt
+    session.flush()
+
+    page = read_source_message_page(session, source_message_id=late_entry.id)
+    assert "Kiln commit: Friday, 11 December 2026, 04:59 IST" in page.page_content
+    assert datetime.fromisoformat(page.metadata["source_committed_at"]) == near_cutoff
+    assert datetime.fromisoformat(page.metadata["captured_at"]) == late_receipt
+    neighbors = list_source_neighbors(session, source_message_id=late_entry.id, direction="after")
+    assert neighbors["messages"] == [
+        {
+            "source_message_id": next_entry.id,
+            "role": "assistant",
+            "captured_at": cutoff.isoformat(),
+            "source_committed_at": cutoff.isoformat(),
+            "preview": next_entry.content,
+            "truncated": False,
+        }
+    ]
 
 
 def test_log_read_pages_reject_a_superseded_revision(session: Session) -> None:

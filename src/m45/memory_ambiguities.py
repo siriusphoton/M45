@@ -50,6 +50,7 @@ def find_memory_ambiguities(
     *,
     query: str,
     limit: int = 5,
+    eligibility: ColumnElement[bool] | None = None,
 ) -> list[dict[str, object]]:
     """Rank open ambiguities by distinct query terms in their descriptions."""
     query = query.strip()
@@ -77,7 +78,7 @@ def find_memory_ambiguities(
             else_=0,
         )
 
-    rows = session.execute(
+    statement = (
         select(
             MemoryAmbiguity.id.label("ambiguity_id"),
             func.left(MemoryAmbiguity.description, 300).label("preview"),
@@ -87,6 +88,9 @@ def find_memory_ambiguities(
         .order_by(score.desc(), MemoryAmbiguity.id)
         .limit(limit)
     )
+    if eligibility is not None:
+        statement = statement.where(eligibility)
+    rows = session.execute(statement)
     return [
         {
             "ambiguity_id": row.ambiguity_id,

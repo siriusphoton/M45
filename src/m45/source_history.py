@@ -68,6 +68,10 @@ class SourceMessage(Base):
         DateTime(timezone=True),
         server_default=func.now(),
     )
+    source_committed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+SOURCE_EVIDENCE_TIME = func.coalesce(SourceMessage.source_committed_at, SourceMessage.captured_at)
 
 
 def capture_source_message(
@@ -78,7 +82,11 @@ def capture_source_message(
     message_id: str,
     role: MessageRole,
     content: str,
+    source_committed_at: datetime | None = None,
 ) -> SourceMessage:
+    if source_committed_at is not None and source_committed_at.utcoffset() is None:
+        raise ValueError("source_committed_at must include a time zone")
+
     statement = (
         insert(SourceMessage)
         .values(
@@ -87,6 +95,7 @@ def capture_source_message(
             message_id=message_id,
             role=role,
             content=content,
+            source_committed_at=source_committed_at,
         )
         .on_conflict_do_nothing(
             constraint="uq_source_messages_identity",
@@ -107,9 +116,13 @@ def capture_source_message(
         )
     ).one()
 
-    if existing.role != role or existing.content != content:
+    if (
+        existing.role != role
+        or existing.content != content
+        or existing.source_committed_at != source_committed_at
+    ):
         raise SourceMessageIdentityConflict(
-            "source message identity already exists with different role or content: "
+            "source message identity already exists with different durable data: "
             f"source={source!r}, "
             f"conversation_id={conversation_id!r}, "
             f"message_id={message_id!r}"

@@ -1,25 +1,31 @@
+from __future__ import annotations
+
 from datetime import UTC, date, datetime
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 from zoneinfo import ZoneInfo
 
 from langchain_core.documents import Document
-from langchain_ollama import OllamaEmbeddings
 from pgvector.sqlalchemy import VECTOR
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
+    ColumnElement,
     Computed,
     DateTime,
     ForeignKey,
     Index,
     Select,
     Text,
+    case,
     delete,
     func,
     literal,
     or_,
     select,
     tuple_,
+)
+from sqlalchemy import (
+    cast as sql_cast,
 )
 from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
 from sqlalchemy.orm import Mapped, Session, aliased, mapped_column
@@ -30,7 +36,10 @@ from m45.daily_log import (
 )
 from m45.database import Base
 from m45.indexing import build_daily_log_passages, build_source_passages
-from m45.source_history import SourceMessage
+from m45.source_history import SOURCE_EVIDENCE_TIME, SourceMessage
+
+if TYPE_CHECKING:
+    from langchain_ollama import OllamaEmbeddings
 
 RRF_RANK_CONSTANT = 60
 READ_PAGE_CHARACTERS = 3_000
@@ -121,16 +130,21 @@ def replace_daily_log_passages(session: Session, *, processing_day: date) -> int
     return len(passages)
 
 
-def replace_source_passages(session: Session, *, source: str, conversation_id: str) -> int:
+def replace_source_passages(
+    session: Session,
+    *,
+    source: str,
+    conversation_id: str,
+    eligibility: ColumnElement[bool] | None = None,
+) -> int:
     """Refresh a conversation's passages, keeping unchanged vectors; caller owns commit."""
-    messages = list(
-        session.scalars(
-            select(SourceMessage).where(
-                SourceMessage.source == source,
-                SourceMessage.conversation_id == conversation_id,
-            )
-        )
+    statement = select(SourceMessage).where(
+        SourceMessage.source == source,
+        SourceMessage.conversation_id == conversation_id,
     )
+    if eligibility is not None:
+        statement = statement.where(eligibility)
+    messages = list(session.scalars(statement))
     passages = build_source_passages(messages)
 
     existing = {
@@ -168,8 +182,45 @@ def replace_source_passages(session: Session, *, source: str, conversation_id: s
     return len(passages)
 
 
+def source_passage_membership(eligibility: ColumnElement[bool]) -> ColumnElement[bool]:
+    """Require a nonempty passage whose canonical members all remain eligible."""
+    raw_ids = SearchPassage.details["source_message_ids"]
+    member_ids = case(
+        (func.jsonb_typeof(raw_ids) == "array", raw_ids),
+        else_=sql_cast(literal("[]"), JSONB),
+    )
+    members = (
+        func.jsonb_array_elements_text(member_ids)
+        .table_valued("source_message_id")
+        .render_derived("member")
+    )
+    invalid_membership = (
+        select(literal(1))
+        .select_from(
+            members.outerjoin(
+                SourceMessage, SourceMessage.id == sql_cast(members.c.source_message_id, BigInteger)
+            )
+        )
+        .where(
+            or_(
+                SourceMessage.id.is_(None),
+                ~eligibility,
+                SourceMessage.source != SearchPassage.source,
+                SourceMessage.conversation_id != SearchPassage.conversation_id,
+            )
+        )
+        .correlate(SearchPassage)
+    )
+    return (func.jsonb_array_length(member_ids) > 0) & ~invalid_membership.exists()
+
+
 def search_lexical_passages(
-    session: Session, *, query: str, scope: SearchScope = "all", limit: int = 10
+    session: Session,
+    *,
+    query: str,
+    scope: SearchScope = "all",
+    limit: int = 10,
+    eligibility: ColumnElement[bool] | None = None,
 ) -> list[SearchPassage]:
     if limit <= 0:
         raise ValueError("limit must be positive")
@@ -193,6 +244,8 @@ def search_lexical_passages(
         statement = statement.where(SearchPassage.daily_log_revision_id.is_not(None))
     elif scope == "source_messages":
         statement = statement.where(SearchPassage.daily_log_revision_id.is_(None))
+    if eligibility is not None:
+        statement = statement.where(eligibility)
     return list(session.scalars(statement))
 
 
@@ -203,6 +256,7 @@ def search_semantic_passages(
     embedding_config: dict[str, object],
     scope: SearchScope = "all",
     limit: int = 10,
+    eligibility: ColumnElement[bool] | None = None,
 ) -> list[SearchPassage]:
     """Rank eligible, compatible passages by cosine distance from the query."""
     if limit <= 0:
@@ -227,6 +281,8 @@ def search_semantic_passages(
         statement = statement.where(SearchPassage.daily_log_revision_id.is_not(None))
     elif scope == "source_messages":
         statement = statement.where(SearchPassage.daily_log_revision_id.is_(None))
+    if eligibility is not None:
+        statement = statement.where(eligibility)
     return list(session.scalars(statement))
 
 
@@ -311,18 +367,47 @@ def search_hybrid_passages(
     scope: SearchScope = "all",
     limit: int = 10,
     candidate_limit: int = 20,
+    eligibility: ColumnElement[bool] | None = None,
 ) -> list[SearchPassage]:
     """Combine lexical and semantic candidates using reciprocal rank fusion."""
+    passages, _ = rank_hybrid_passages(
+        session,
+        query=query,
+        query_embedding=query_embedding,
+        embedding_config=embedding_config,
+        scope=scope,
+        limit=limit,
+        candidate_limit=candidate_limit,
+        eligibility=eligibility,
+    )
+    return passages
+
+
+def rank_hybrid_passages(
+    session: Session,
+    *,
+    query: str,
+    query_embedding: list[float],
+    embedding_config: dict[str, object],
+    scope: SearchScope = "all",
+    limit: int = 10,
+    candidate_limit: int = 20,
+    eligibility: ColumnElement[bool] | None = None,
+) -> tuple[list[SearchPassage], bool]:
+    """Rank passages and report whether compatible semantic candidates contributed."""
     if not 0 < limit <= candidate_limit:
         raise ValueError("limits must satisfy 0 < limit <= candidate_limit")
 
-    lexical = search_lexical_passages(session, query=query, scope=scope, limit=candidate_limit)
+    lexical = search_lexical_passages(
+        session, query=query, scope=scope, limit=candidate_limit, eligibility=eligibility
+    )
     semantic = search_semantic_passages(
         session,
         query_embedding=query_embedding,
         embedding_config=embedding_config,
         scope=scope,
         limit=candidate_limit,
+        eligibility=eligibility,
     )
 
     passages: dict[str, SearchPassage] = {}
@@ -332,7 +417,7 @@ def search_hybrid_passages(
             passages[passage.id] = passage
             scores[passage.id] = scores.get(passage.id, 0.0) + 1.0 / (RRF_RANK_CONSTANT + rank)
     ranked_ids = sorted(scores, key=lambda passage_id: (-scores[passage_id], passage_id))
-    return [passages[passage_id] for passage_id in ranked_ids[:limit]]
+    return [passages[passage_id] for passage_id in ranked_ids[:limit]], bool(semantic)
 
 
 def _read_text_page(content: str, *, offset: int, limit: int) -> tuple[str, int | None]:
@@ -354,13 +439,25 @@ def read_source_message_page(
 ) -> Document:
     """Read a bounded part of one original message, retaining its attribution."""
     message = session.get_one(SourceMessage, source_message_id)
+    return format_source_message_page(message, offset=offset, limit=limit)
+
+
+def format_source_message_page(
+    message: SourceMessage,
+    *,
+    offset: int = 0,
+    limit: int = READ_PAGE_CHARACTERS,
+) -> Document:
     text, next_offset = _read_text_page(message.content, offset=offset, limit=limit)
-    timestamp = message.captured_at.astimezone(ZoneInfo("Asia/Kolkata"))
+    timestamp = (message.source_committed_at or message.captured_at).astimezone(
+        ZoneInfo("Asia/Kolkata")
+    )
+    time_label = "Kiln commit: " if message.source_committed_at is not None else ""
     return Document(
         id=f"source-message:{message.id}:{offset}",
         page_content=(
             f"Source message ({message.source})\n"
-            f"[{timestamp:%A, %d %B %Y, %H:%M IST}] {message.role}:\n\n{text}"
+            f"[{time_label}{timestamp:%A, %d %B %Y, %H:%M IST}] {message.role}:\n\n{text}"
         ),
         metadata={
             "kind": "source_message",
@@ -369,6 +466,11 @@ def read_source_message_page(
             "conversation_id": message.conversation_id,
             "role": message.role,
             "captured_at": message.captured_at.isoformat(),
+            **(
+                {"source_committed_at": message.source_committed_at.isoformat()}
+                if message.source_committed_at is not None
+                else {}
+            ),
             "offset": offset,
             "next_offset": next_offset,
         },
@@ -389,6 +491,15 @@ def read_daily_log_page(
             DailyLogRevision.id.in_(_select_latest_daily_log_revision_ids()),
         )
     ).one()
+    return format_daily_log_page(log_revision, offset=offset, limit=limit)
+
+
+def format_daily_log_page(
+    log_revision: DailyLogRevision,
+    *,
+    offset: int = 0,
+    limit: int = READ_PAGE_CHARACTERS,
+) -> Document:
     text, next_offset = _read_text_page(log_revision.content, offset=offset, limit=limit)
     return Document(
         id=f"daily-log-page:{log_revision.id}:{offset}",
@@ -406,22 +517,29 @@ def read_daily_log_page(
     )
 
 
-def list_daily_logs(session: Session, *, start_day: date, end_day: date) -> dict[str, object]:
+def list_daily_logs(
+    session: Session,
+    *,
+    start_day: date,
+    end_day: date,
+    eligibility: ColumnElement[bool] | None = None,
+) -> dict[str, object]:
     """List current log previews in an inclusive processing-day range."""
     if end_day < start_day:
         raise ValueError("end_day must be on or after start_day")
-    rows = list(
-        session.scalars(
-            select(DailyLogRevision)
-            .where(
-                DailyLogRevision.id.in_(_select_latest_daily_log_revision_ids()),
-                DailyLogRevision.processing_day >= start_day,
-                DailyLogRevision.processing_day <= end_day,
-            )
-            .order_by(DailyLogRevision.processing_day)
-            .limit(BROWSE_PAGE_SIZE + 1)
+    statement = (
+        select(DailyLogRevision)
+        .where(
+            DailyLogRevision.id.in_(_select_latest_daily_log_revision_ids()),
+            DailyLogRevision.processing_day >= start_day,
+            DailyLogRevision.processing_day <= end_day,
         )
+        .order_by(DailyLogRevision.processing_day)
+        .limit(BROWSE_PAGE_SIZE + 1)
     )
+    if eligibility is not None:
+        statement = statement.where(eligibility)
+    rows = list(session.scalars(statement))
     return {
         "logs": [
             {
@@ -443,24 +561,35 @@ def list_daily_logs(session: Session, *, start_day: date, end_day: date) -> dict
 
 
 def list_source_neighbors(
-    session: Session, *, source_message_id: int, direction: BrowseDirection
+    session: Session,
+    *,
+    source_message_id: int,
+    direction: BrowseDirection,
+    eligibility: ColumnElement[bool] | None = None,
 ) -> dict[str, object]:
     """List neighboring message previews within the anchor's source conversation."""
-    anchor = session.get_one(SourceMessage, source_message_id)
-    position = tuple_(SourceMessage.captured_at, SourceMessage.id)
-    anchor_position = tuple_(literal(anchor.captured_at), literal(anchor.id))
+    anchor_statement = select(SourceMessage).where(SourceMessage.id == source_message_id)
+    if eligibility is not None:
+        anchor_statement = anchor_statement.where(eligibility)
+    anchor = session.scalars(anchor_statement).one()
+    position = tuple_(SOURCE_EVIDENCE_TIME, SourceMessage.id)
+    anchor_position = tuple_(
+        literal(anchor.source_committed_at or anchor.captured_at), literal(anchor.id)
+    )
     statement = select(SourceMessage).where(
         SourceMessage.source == anchor.source,
         SourceMessage.conversation_id == anchor.conversation_id,
     )
     if direction == "before":
         statement = statement.where(position < anchor_position).order_by(
-            SourceMessage.captured_at.desc(), SourceMessage.id.desc()
+            SOURCE_EVIDENCE_TIME.desc(), SourceMessage.id.desc()
         )
     else:
         statement = statement.where(position > anchor_position).order_by(
-            SourceMessage.captured_at, SourceMessage.id
+            SOURCE_EVIDENCE_TIME, SourceMessage.id
         )
+    if eligibility is not None:
+        statement = statement.where(eligibility)
     rows = list(session.scalars(statement.limit(BROWSE_PAGE_SIZE + 1)))
     selected = rows[:BROWSE_PAGE_SIZE]
     next_anchor_id = selected[-1].id if len(rows) > BROWSE_PAGE_SIZE else None
@@ -476,6 +605,15 @@ def list_source_neighbors(
                 "source_message_id": row.id,
                 "role": row.role,
                 "captured_at": row.captured_at.astimezone(ZoneInfo("Asia/Kolkata")).isoformat(),
+                **(
+                    {
+                        "source_committed_at": row.source_committed_at.astimezone(
+                            ZoneInfo("Asia/Kolkata")
+                        ).isoformat()
+                    }
+                    if row.source_committed_at is not None
+                    else {}
+                ),
                 "preview": row.content[:BROWSE_PREVIEW_CHARACTERS],
                 "truncated": len(row.content) > BROWSE_PREVIEW_CHARACTERS,
             }

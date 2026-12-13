@@ -9,8 +9,11 @@ class Base(DeclarativeBase):
     pass
 
 
-def create_database_engine(settings: Settings) -> Engine:
+def create_database_engine(
+    settings: Settings, *, connect_args: dict[str, object] | None = None
+) -> Engine:
     return create_engine(
         str(settings.database_url),
         pool_pre_ping=True,
+        connect_args=connect_args or {},
     )
