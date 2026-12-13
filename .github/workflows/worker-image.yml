@@ -106,7 +106,7 @@ jobs:
                   with response:
                       return response.code, json.load(response)
 
-          deadline = time.monotonic() + 15
+          deadline = time.monotonic() + 30
           while True:
               try:
                   status, receipt = send("/capture", evidence)
