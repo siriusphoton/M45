@@ -163,12 +163,9 @@ def load_daily_source_messages(
     if not eligible_sources or conversation_ids == ():
         return []
 
-    statement = (
-        select(SourceMessage)
-        .where(
-            SourceMessage.source.in_(eligible_sources),
-            _source_in_processing_day(processing_day),
-        )
+    statement = select(SourceMessage).where(
+        SourceMessage.source.in_(eligible_sources),
+        _source_in_processing_day(processing_day),
     )
     if before is not None:
         statement = statement.where(SourceMessage.captured_at < before)

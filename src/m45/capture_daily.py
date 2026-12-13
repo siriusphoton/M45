@@ -59,9 +59,7 @@ def ensure_capture_revision_scope(
     )
     members = set(session.execute(scope).tuples())
     if not members or any(
-        member_source != source
-        or conversation_id not in conversation_ids
-        or not committed
+        member_source != source or conversation_id not in conversation_ids or not committed
         for member_source, conversation_id, committed in members
     ):
         raise CaptureDayConflict("daily log belongs to a different corpus")
